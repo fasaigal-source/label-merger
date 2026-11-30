@@ -820,25 +820,31 @@ def extract_items_from_pdf(pdf_path):
 
 # ── OVERLAY FUNCTIONS ─────────────────────────────────────────────────────────
 
-def draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h=None):
+def draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h=None, page_w=None):
     """Stamp the label's page number within the batch and the batch id onto
     the bottom-left corner. Printed on every label across all tabs so each one
     can be traced back to its batch and position. No-op when no batch id.
 
-    Inset matters: full-size (A4) pages go through desktop printers with a
-    5-6mm unprintable margin. Text closer to the edge than that is clipped,
-    and worse, a "fit to printable area" driver shrinks the WHOLE page to pull
-    that corner ink into range — which makes the label itself print smaller.
-    So keep well inside on A4. Thermal 4x6 label printers print much closer to
-    the edge, so the tighter inset is kept there."""
+    Both the inset and the font size scale WITH THE PAGE rather than being
+    fixed point values, because the page is not always printed at its own
+    size. An A4 Easy Ship page printed onto A6 label stock is halved, so a
+    fixed 8pt stamp lands at ~4pt and is unreadable, and a fixed 8pt inset
+    lands ~1.4mm from the edge, inside the strip printers can't print on.
+    Scaling by page width keeps the stamp at the same relative position and
+    weight whatever size the page ends up being printed at.
+
+    Roughly: A4 (595pt wide) -> ~30pt inset, ~16pt text; A6 / 4x6 (288-298pt
+    wide) -> ~15pt inset, ~8pt text."""
     if not batch_id:
         return
     if page_num and total_pages:
         text = 'p' + str(page_num) + '/' + str(total_pages) + '  B:' + str(batch_id)
     else:
         text = 'B:' + str(batch_id)
-    inset = 30.0 if (page_h or 0) > 600 else 10.0
-    c.setFont('Helvetica-Bold', 8)
+    w = float(page_w or page_h or 288.0)
+    inset = max(10.0, min(32.0, w * 0.05))
+    font_size = max(7.0, min(16.0, w * 0.028))
+    c.setFont('Helvetica-Bold', font_size)
     c.setFillColorRGB(0, 0, 0)
     c.drawString(inset, inset, text)
 
@@ -1267,7 +1273,7 @@ def create_thirdparty_overlay(items, page_w, page_h, page_num=None, total_pages=
     No header; one row per SKU; grows downward and auto-shrinks to fit the band."""
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
-    draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h)
+    draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h, page_w)
     if not items:
         c.save(); packet.seek(0); return packet
 
@@ -1352,6 +1358,54 @@ ES_STAMP_X0_FRAC = 0.33
 ES_STAMP_X1_FRAC = 0.69
 ES_STAMP_TOP_FRAC = 0.02    # from top of page
 ES_STAMP_BOT_FRAC = 0.17    # from top of page
+
+# ── EASY SHIP → A6 THERMAL (100 x 150mm) ─────────────────────────────────────
+# Amazon hands these over as A4 pages with the actual label sitting inside a
+# wide white border, so printing the A4 straight onto a 100x150mm thermal
+# label wastes ~25% of the label to margin. We crop to the real ink area and
+# scale it up to fill the thermal label instead.
+#
+# The ink bounding box was pixel-scanned across pages 1, 2, 11, 26 and 44 of a
+# real 44-label batch and came back byte-identical on every page (zero spread),
+# so these fractions are fixed rather than measured per page.
+ES_CONTENT_L_FRAC = 0.0847
+ES_CONTENT_T_FRAC = 0.0855
+ES_CONTENT_R_FRAC = 0.9492
+ES_CONTENT_B_FRAC = 0.9795
+
+# The sender line ("M 4 MART LIMITED" left, "Marketplace" right) — the SKU/Qty
+# is drawn inline on this line, in the gap between the two. Located with
+# pytesseract image_to_data on a real label: "LIMITED" ends at x=0.312 and
+# "Marketplace" starts at x=0.705, both on the line at y=0.0855.
+ES_SENDER_TOP_FRAC = 0.0855   # top of the sender text, from top of page
+ES_SENDER_H_FRAC = 0.0131     # its cap height
+ES_SKU_INLINE_X0_FRAC = 0.330  # just right of "M 4 MART LIMITED"
+ES_SKU_INLINE_X1_FRAC = 0.690  # just left of "Marketplace"
+
+# Output page: 100 x 150mm thermal label.
+ES_OUT_W_PT = 100.0 * 72.0 / 25.4   # 283.46pt
+ES_OUT_H_PT = 150.0 * 72.0 / 25.4   # 425.20pt
+ES_OUT_MARGIN_PT = 4.0              # keep ink ~1.4mm off the label edge
+
+
+def easyship_a6_transform(pw, ph):
+    """Work out how to place an A4 Easy Ship page onto a 100x150mm thermal
+    label: crop to the label's real ink area and scale it up to fill.
+
+    Returns (scale, tx, ty) for a pypdf Transformation, plus the output page
+    size. Aspect ratio is preserved (never distort a barcode) and the result
+    is centred on the label."""
+    cx0 = pw * ES_CONTENT_L_FRAC
+    cx1 = pw * ES_CONTENT_R_FRAC
+    cy1 = ph * (1.0 - ES_CONTENT_T_FRAC)   # PDF coords: y counts from bottom
+    cy0 = ph * (1.0 - ES_CONTENT_B_FRAC)
+    cw = max(cx1 - cx0, 1.0)
+    ch = max(cy1 - cy0, 1.0)
+    m = ES_OUT_MARGIN_PT
+    s = min((ES_OUT_W_PT - 2 * m) / cw, (ES_OUT_H_PT - 2 * m) / ch)
+    tx = (ES_OUT_W_PT - cw * s) / 2.0 - cx0 * s
+    ty = (ES_OUT_H_PT - ch * s) / 2.0 - cy0 * s
+    return s, tx, ty
 
 
 def _ocr_crop(page_image, left, top, right, bot):
@@ -1441,53 +1495,52 @@ def parse_easyship_items(raw_line):
     return items
 
 
-def create_easyship_overlay(items, page_w, page_h, page_num=None, total_pages=None, batch_id=None):
-    """Big, clear SKU/Qty stamp for Easy Ship labels, drawn at the top of
-    the label between 'M4 MART LIMITED' on the left and 'Marketplace / EVRi'
-    on the right. SKU and qty share one line per item (e.g. '1818-P4 x 2').
-    Auto-shrinks only as far as needed for a long SKU or several items."""
+def create_easyship_overlay(items, page_w, page_h, page_num=None, total_pages=None,
+                            batch_id=None, sku_box=None):
+    """SKU/Qty stamp for an Easy Ship label, drawn INLINE on the sender line \u2014
+    on the same line as "M 4 MART LIMITED", in the gap before "Marketplace" \u2014
+    rather than in a separate box above it.
+
+    sku_box is (x0, x1, baseline_y, cap_h) in OUTPUT page points, already
+    mapped through the A4->A6 transform by the caller, so the text lands on
+    the sender line wherever that line ended up after scaling. Font size is
+    derived from cap_h so the SKU matches the weight of the text beside it,
+    then shrunk if needed to fit the gap; several items go on one line and
+    only stack if they genuinely cannot fit."""
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
-    draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h)
-    if not items:
+    draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h, page_w)
+    if not items or not sku_box:
         c.save(); packet.seek(0); return packet
 
     FONT = 'Helvetica-Bold'
-    bx0 = page_w * ES_STAMP_X0_FRAC
-    bx1 = page_w * ES_STAMP_X1_FRAC
-    by_top = page_h * (1 - ES_STAMP_TOP_FRAC)
-    by_bot_limit = page_h * (1 - ES_STAMP_BOT_FRAC)
-    avail_w = bx1 - bx0 - 12
-    avail_h = by_top - by_bot_limit - 12
+    x0, x1, baseline, cap_h = sku_box
+    avail_w = max(x1 - x0, 20.0)
+    # Cap height is ~0.72 of font size for Helvetica; match the sender line
+    # and allow a little extra weight so the SKU reads first.
+    base_fs = max(5.0, min(14.0, (cap_h / 0.72) * 1.15))
 
-    lines = [f'{s} \u00d7 {q}' for s, q in items]
+    parts = [f'{s} \u00d7 {q}' for s, q in items]
+    single = '   '.join(parts)
 
-    # Starting (largest) size for the SKU/Qty text \u2014 one step down from the
-    # original 20pt, as asked, so the stamp sits lighter on the label.
-    row_fs = 18.0
-    while row_fs > 8.0:
-        lh = row_fs + 5
-        total_h = len(lines) * lh
-        max_w = max(c.stringWidth(l, FONT, row_fs) for l in lines)
-        if total_h <= avail_h and max_w <= avail_w:
-            break
-        row_fs -= 1.0
-    lh = row_fs + 5
+    fs = base_fs
+    while fs > 5.0 and c.stringWidth(single, FONT, fs) > avail_w:
+        fs -= 0.25
 
-    box_h = min(len(lines) * lh + 12, avail_h + 12)
-    box_w = avail_w + 12
-    by1 = by_top
-    by0 = by1 - box_h
-
-    c.setLineWidth(1.2)
-    c.setFillColorRGB(0.94, 0.94, 0.94)
-    c.rect(bx0, by0, box_w, box_h, stroke=1, fill=1)
     c.setFillColorRGB(0, 0, 0)
-    c.setFont(FONT, row_fs)
-    ry = by1 - 6 - row_fs
-    for l in lines:
-        c.drawString(bx0 + 6, ry, l)
-        ry -= lh
+    if c.stringWidth(single, FONT, fs) <= avail_w or len(parts) == 1:
+        c.setFont(FONT, fs)
+        c.drawString(x0, baseline, single)
+    else:
+        # Too wide even shrunk \u2014 stack the items downward from the sender line.
+        fs = base_fs
+        while fs > 5.0 and max(c.stringWidth(p, FONT, fs) for p in parts) > avail_w:
+            fs -= 0.25
+        c.setFont(FONT, fs)
+        ry = baseline
+        for p in parts:
+            c.drawString(x0, ry, p)
+            ry -= fs * 1.15
 
     c.save()
     packet.seek(0)
@@ -1565,7 +1618,10 @@ def process_easyship(job_id, pdf_files, tmpdir):
     writer = PdfWriter()
     curtain_writer = PdfWriter() if curtain_entries else None
     if pick_list:
-        pick_list_buf = create_pick_list_page(pick_list, run_label, len(included_entries))
+        # Same 100x150mm size as the labels, so the whole PDF is one page size
+        # for the thermal printer.
+        pick_list_buf = create_pick_list_page(pick_list, run_label, len(included_entries),
+                                              ES_OUT_W_PT, ES_OUT_H_PT)
         for pg in PdfReader(pick_list_buf).pages:
             writer.add_page(pg)
 
@@ -1584,17 +1640,33 @@ def process_easyship(job_id, pdf_files, tmpdir):
             pw = float(page.mediabox.width)
             ph = float(page.mediabox.height)
             overlay_rows = [(it['sku'], it['qty']) for it in ent['items']] if ent['items'] else []
-            # pypdf 7 removed merging onto a page that isn't owned by a writer,
-            # so attach the page to its writer FIRST and stamp the attached copy.
-            added = target_writer.add_page(page)
+
+            # Crop the A4 page to the label's real ink area and scale it up to
+            # fill a 100x150mm thermal label, instead of emitting the A4 page
+            # with its wide white border. pypdf 7 requires the destination page
+            # to belong to a writer before anything is merged onto it.
+            s, tx, ty = easyship_a6_transform(pw, ph)
+            added = target_writer.add_page(
+                PageObject.create_blank_page(width=ES_OUT_W_PT, height=ES_OUT_H_PT))
             page_added = True
+            added.merge_transformed_page(page, Transformation().scale(s).translate(tx, ty))
+
+            # Map the sender line ("M 4 MART LIMITED") through the same
+            # transform so the SKU lands inline with it on the scaled label.
+            sku_x0 = (pw * ES_SKU_INLINE_X0_FRAC) * s + tx
+            sku_x1 = (pw * ES_SKU_INLINE_X1_FRAC) * s + tx
+            sender_baseline = ph * (1.0 - ES_SENDER_TOP_FRAC - ES_SENDER_H_FRAC)
+            sku_y = sender_baseline * s + ty
+            sku_cap_h = (ph * ES_SENDER_H_FRAC) * s
+
             # Stamp is best-effort: if it fails, the un-stamped label still
             # goes out rather than the whole batch being lost.
             stamp_err = None
             try:
-                ov = create_easyship_overlay(overlay_rows, pw, ph,
+                ov = create_easyship_overlay(overlay_rows, ES_OUT_W_PT, ES_OUT_H_PT,
                                              page_num=i + 1, total_pages=len(included_entries),
-                                             batch_id=run_label)
+                                             batch_id=run_label,
+                                             sku_box=(sku_x0, sku_x1, sku_y, sku_cap_h))
                 added.merge_page(PdfReader(ov).pages[0])
             except Exception as se:
                 stamp_err = str(se)
@@ -2298,7 +2370,7 @@ def create_evri_direct_overlay(items, page_w, page_h, page_num=None, total_pages
     label (the sender/logo region) instead of mid-label."""
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
-    draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h)
+    draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h, page_w)
     if not items:
         c.save(); packet.seek(0); return packet
 
