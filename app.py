@@ -1382,6 +1382,13 @@ ES_SENDER_H_FRAC = 0.0131     # its cap height
 ES_SKU_INLINE_X0_FRAC = 0.330  # just right of "M 4 MART LIMITED"
 ES_SKU_INLINE_X1_FRAC = 0.690  # just left of "Marketplace"
 
+# Top of the big datamatrix block, from the top of the A4 page. Multiple SKUs
+# are listed one per line downward from the sender line, so this is the floor
+# they must stay above. Measured by row-scanning a rendered label: the block
+# starts 55.9pt from the top of the finished 100x150mm label.
+ES_BARCODE_TOP_FRAC = 0.185
+ES_SKU_LIST_GAP_PT = 3.0       # clearance kept above the barcode block
+
 # Output page: 100 x 150mm thermal label.
 ES_OUT_W_PT = 100.0 * 72.0 / 25.4   # 283.46pt
 ES_OUT_H_PT = 150.0 * 72.0 / 25.4   # 425.20pt
@@ -1501,12 +1508,16 @@ def create_easyship_overlay(items, page_w, page_h, page_num=None, total_pages=No
     on the same line as "M 4 MART LIMITED", in the gap before "Marketplace" \u2014
     rather than in a separate box above it.
 
-    sku_box is (x0, x1, baseline_y, cap_h) in OUTPUT page points, already
-    mapped through the A4->A6 transform by the caller, so the text lands on
-    the sender line wherever that line ended up after scaling. Font size is
-    derived from cap_h so the SKU matches the weight of the text beside it,
-    then shrunk if needed to fit the gap; several items go on one line and
-    only stack if they genuinely cannot fit."""
+    Several SKUs are ALWAYS listed one per line, stacked downward from the
+    sender line \u2014 never run side by side \u2014 so a multi-item parcel reads as a
+    list the packer can tick off.
+
+    sku_box is (x0, x1, baseline_y, cap_h, band_bottom) in OUTPUT page points,
+    already mapped through the A4->A6 transform by the caller, so the text
+    lands on the sender line wherever that line ended up after scaling.
+    band_bottom is the lowest y the list may reach (just above the barcode
+    block); the font shrinks until the whole list fits that band and each
+    line fits the gap width."""
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
     draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h, page_w)
@@ -1514,33 +1525,33 @@ def create_easyship_overlay(items, page_w, page_h, page_num=None, total_pages=No
         c.save(); packet.seek(0); return packet
 
     FONT = 'Helvetica-Bold'
-    x0, x1, baseline, cap_h = sku_box
+    x0, x1, baseline, cap_h = sku_box[0], sku_box[1], sku_box[2], sku_box[3]
+    band_bottom = sku_box[4] if len(sku_box) > 4 else baseline
     avail_w = max(x1 - x0, 20.0)
+    # Room below the sender line before the barcode block starts.
+    avail_h = max(baseline - band_bottom, 0.0)
     # Cap height is ~0.72 of font size for Helvetica; match the sender line
     # and allow a little extra weight so the SKU reads first.
     base_fs = max(5.0, min(14.0, (cap_h / 0.72) * 1.15))
 
-    parts = [f'{s} \u00d7 {q}' for s, q in items]
-    single = '   '.join(parts)
+    lines = [f'{s} \u00d7 {q}' for s, q in items]
 
+    # One SKU per line. Shrink until every line fits the width AND the whole
+    # stack fits the band above the barcode.
     fs = base_fs
-    while fs > 5.0 and c.stringWidth(single, FONT, fs) > avail_w:
+    while fs > 4.0:
+        widest = max(c.stringWidth(l, FONT, fs) for l in lines)
+        stack_h = (len(lines) - 1) * (fs * 1.15)
+        if widest <= avail_w and stack_h <= avail_h:
+            break
         fs -= 0.25
 
     c.setFillColorRGB(0, 0, 0)
-    if c.stringWidth(single, FONT, fs) <= avail_w or len(parts) == 1:
-        c.setFont(FONT, fs)
-        c.drawString(x0, baseline, single)
-    else:
-        # Too wide even shrunk \u2014 stack the items downward from the sender line.
-        fs = base_fs
-        while fs > 5.0 and max(c.stringWidth(p, FONT, fs) for p in parts) > avail_w:
-            fs -= 0.25
-        c.setFont(FONT, fs)
-        ry = baseline
-        for p in parts:
-            c.drawString(x0, ry, p)
-            ry -= fs * 1.15
+    c.setFont(FONT, fs)
+    ry = baseline
+    for l in lines:
+        c.drawString(x0, ry, l)
+        ry -= fs * 1.15
 
     c.save()
     packet.seek(0)
@@ -1658,6 +1669,8 @@ def process_easyship(job_id, pdf_files, tmpdir):
             sender_baseline = ph * (1.0 - ES_SENDER_TOP_FRAC - ES_SENDER_H_FRAC)
             sku_y = sender_baseline * s + ty
             sku_cap_h = (ph * ES_SENDER_H_FRAC) * s
+            # Floor for the stacked SKU list: just above the barcode block.
+            sku_band_bottom = (ph * (1.0 - ES_BARCODE_TOP_FRAC)) * s + ty + ES_SKU_LIST_GAP_PT
 
             # Stamp is best-effort: if it fails, the un-stamped label still
             # goes out rather than the whole batch being lost.
@@ -1666,7 +1679,8 @@ def process_easyship(job_id, pdf_files, tmpdir):
                 ov = create_easyship_overlay(overlay_rows, ES_OUT_W_PT, ES_OUT_H_PT,
                                              page_num=i + 1, total_pages=len(included_entries),
                                              batch_id=run_label,
-                                             sku_box=(sku_x0, sku_x1, sku_y, sku_cap_h))
+                                             sku_box=(sku_x0, sku_x1, sku_y, sku_cap_h,
+                                                      sku_band_bottom))
                 added.merge_page(PdfReader(ov).pages[0])
             except Exception as se:
                 stamp_err = str(se)
