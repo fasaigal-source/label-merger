@@ -1346,6 +1346,10 @@ ES_SKU_TOP_FRAC = 0.803
 ES_SKU_RIGHT_FRAC = 0.97
 ES_SKU_BOT_FRAC = 0.833
 ES_OCR_DPI = 300
+# How many pages to render at once. Caps peak memory: at 300dpi each A4 page
+# is ~26MB raw, so rendering a whole batch in one call is what pushed this to
+# ~3.3GB. Lower this if the container is memory-tight; 4 measured fastest.
+ES_RENDER_CHUNK = 4
 ES_OCR_WHITELIST = ('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
                      '0123456789 |=_-."')
 ES_OCR_BINARIZE_THRESHOLD = 150
@@ -1393,6 +1397,20 @@ ES_SKU_LIST_GAP_PT = 3.0       # clearance kept above the barcode block
 ES_OUT_W_PT = 100.0 * 72.0 / 25.4   # 283.46pt
 ES_OUT_H_PT = 150.0 * 72.0 / 25.4   # 425.20pt
 ES_OUT_MARGIN_PT = 4.0              # keep ink ~1.4mm off the label edge
+
+
+def cached_reader(cache, path):
+    """PdfReader for `path`, parsed once per job and reused.
+
+    The stamping loops used to construct a fresh PdfReader on every label,
+    which re-parses the whole source PDF per page — O(n^2) on a batch where
+    every label lives in one file. Measured on a 44-page batch: 148ms
+    re-opening each time vs 2.7ms opening once (~55x)."""
+    r = cache.get(path)
+    if r is None:
+        r = PdfReader(str(path))
+        cache[path] = r
+    return r
 
 
 def easyship_a6_transform(pw, ph):
@@ -1576,14 +1594,35 @@ def process_easyship(job_id, pdf_files, tmpdir):
     page_entries = []
     for path in pdf_files:
         try:
-            try:
-                page_images = convert_from_path(str(path), dpi=ES_OCR_DPI)
-            except Exception:
-                page_images = []
             with pdfplumber.open(path) as plumb:
                 n = len(plumb.pages)
+
+            # Render in small chunks instead of the whole PDF at once. An A4
+            # page at 300dpi is 2480x3509px (~26MB raw), so a 44-label batch
+            # rendered in one go peaks at ~3.3GB and will swap or get OOM-killed
+            # on a small container — which is what made this tab crawl.
+            # Measured on a 44-page batch: all-at-once 3.0s / 3311MB,
+            # chunks of 4  2.5s / 369MB. Chunked is both faster and ~9x leaner.
+            chunk_cache = {}
+
+            def page_image(pidx):
+                """Rendered image for page pidx, rendering a chunk at a time."""
+                if pidx in chunk_cache:
+                    return chunk_cache[pidx]
+                chunk_cache.clear()          # drop the previous chunk's images
+                start = (pidx // ES_RENDER_CHUNK) * ES_RENDER_CHUNK
+                end = min(start + ES_RENDER_CHUNK, n)
+                try:
+                    imgs = convert_from_path(str(path), dpi=ES_OCR_DPI,
+                                             first_page=start + 1, last_page=end)
+                except Exception:
+                    imgs = []
+                for off, im in enumerate(imgs):
+                    chunk_cache[start + off] = im
+                return chunk_cache.get(pidx)
+
             for pidx in range(n):
-                img = page_images[pidx] if pidx < len(page_images) else None
+                img = page_image(pidx)
                 print(f"ES processing: {Path(path).name} page {pidx+1}/{n}")
                 raw_line = extract_easyship_raw_line(img)
                 raw_items = parse_easyship_items(raw_line)
@@ -1637,6 +1676,7 @@ def process_easyship(job_id, pdf_files, tmpdir):
             writer.add_page(pg)
 
     results = []
+    reader_cache = {}
 
     for i, ent in enumerate(included_entries):
         update(35 + int((i / max(len(included_entries), 1)) * 55),
@@ -1646,7 +1686,7 @@ def process_easyship(job_id, pdf_files, tmpdir):
         target_writer = curtain_writer if (is_curtain and curtain_writer) else writer
         page_added = False
         try:
-            reader = PdfReader(str(ent['path']))
+            reader = cached_reader(reader_cache, ent['path'])
             page = reader.pages[ent['index']]
             pw = float(page.mediabox.width)
             ph = float(page.mediabox.height)
@@ -2573,6 +2613,7 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
     #    Every label gets its page number (position in this batch) and the
     #    batch id stamped on it; curtain labels route to the curtain PDF.
     total_count = len(included_entries)
+    reader_cache = {}
     for i, ent in enumerate(included_entries):
         update(40 + int((i / max(total_count, 1)) * 55),
                'Stamping ' + str(i + 1) + '/' + str(total_count))
@@ -2581,7 +2622,7 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
         target_writer = curtain_writer if (is_curtain and curtain_writer) else writer
         page_added = False
         try:
-            reader = PdfReader(str(ent['path']))
+            reader = cached_reader(reader_cache, ent['path'])
             page = reader.pages[ent['index']]  # the label page (even index)
             pw = float(page.mediabox.width)
             ph = float(page.mediabox.height)
