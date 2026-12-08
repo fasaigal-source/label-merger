@@ -75,8 +75,8 @@ def init_db():
             )
         ''')
         # Merged label PDFs, stored in the DB (not the filesystem) so they
-        # survive Railway restarts/redeploys. Kept for 2 days on a rolling
-        # basis — see cleanup_old_label_files(), called on every /upload.
+        # survive Railway restarts/redeploys. Kept on a rolling basis for LABEL_RETENTION_DAYS — see
+        # cleanup_old_label_files(), called on every /upload.
         cur.execute('''
             CREATE TABLE IF NOT EXISTS label_files (
                 job_id TEXT PRIMARY KEY,
@@ -202,15 +202,22 @@ def get_next_batch_id():
 
 # ── LABEL FILE STORAGE (2-day rolling retention) + PICK LIST HISTORY ────────
 
+# How long finished label PDFs are kept and remain downloadable. Was 2 days;
+# raised to 31 so a label can be found and reprinted up to a month later.
+# A month of batches is a few hundred MB at most, well within Postgres limits.
+LABEL_RETENTION_DAYS = 31
+
+
 def cleanup_old_label_files():
-    """Delete label PDFs older than 2 days. Called opportunistically on every
-    /upload rather than via a separate scheduled worker — Railway has no
+    """Delete label PDFs older than LABEL_RETENTION_DAYS. Called opportunistically
+    on every /upload rather than via a separate scheduled worker — Railway has no
     lightweight built-in cron for this app, and an upload-triggered sweep
     keeps the table pruned without adding a second process to run/monitor."""
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("DELETE FROM label_files WHERE created_at < NOW() - INTERVAL '2 days'")
+        cur.execute("DELETE FROM label_files WHERE created_at < NOW() - INTERVAL '%s days'"
+                    % int(LABEL_RETENTION_DAYS))
         conn.commit()
         cur.close()
         conn.close()
@@ -1652,9 +1659,10 @@ def process_easyship(job_id, pdf_files, tmpdir):
     included_entries.sort(key=lambda e: e['sort_key'])
 
     # --- Separate curtain labels (SKU starts with 6004-) from the rest ---
+    # Routing is done per-label by the is_curtain flag in the stamping loop
+    # below; we only need the curtain set here.
     curtain_entries = [e for e in included_entries if
                        any(it['sku'].upper().startswith('6004-') for it in e.get('items', []) if it.get('sku'))]
-    main_entries = [e for e in included_entries if e not in curtain_entries]
 
     # Build pick list from ALL included entries (curtains + main) so the
     # overall pick list is complete — the picker still needs to see what's
@@ -2582,7 +2590,6 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
     curtain_entries = [e for e in included_entries if
                        any(it['sku'].upper().startswith('6004-')
                            for it in e.get('items', []) if it.get('sku'))]
-    main_entries = [e for e in included_entries if e not in curtain_entries]
 
     # Pick list is built from ALL included entries (curtains + main) so the
     # overall totals stay complete even though curtains print separately.
@@ -3439,7 +3446,7 @@ def download_evri_csv(job_id):
 
 @app.route('/label-history')
 def label_history():
-    """Every currently-retained label file (2-day rolling window, oldest
+    """Every currently-retained label file (31-day rolling window, oldest
     already swept out by cleanup_old_label_files), most recent first — this
     is what the front-page "Recent Label Files" list reads from."""
     try:
@@ -3463,6 +3470,132 @@ def label_history():
         'filename': r['filename'],
         'created_at': r['created_at'].isoformat() if r['created_at'] else None,
     } for r in rows])
+
+
+@app.route('/label-archive')
+def label_archive():
+    """Browsable list of every label file still retained (now a 31-day window),
+    newest first, grouped by day, each with a download link. A search box
+    filters by filename / batch / tab so an older batch can be found and
+    reprinted. Server-rendered so it works without any front-end change."""
+    q = (request.args.get('q', '') or '').strip()
+    tab_filter = request.args.get('tab', 'all')
+    tz = ZoneInfo('Europe/London')
+    try:
+        conn = get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        sql = ('SELECT job_id, tab, batch_id, filename, created_at, '
+               'length(file_data) AS bytes FROM label_files')
+        clauses, params = [], []
+        if tab_filter in ('amazon', 'thirdparty', 'easyship', 'evri_direct'):
+            clauses.append('tab = %s'); params.append(tab_filter)
+        if q:
+            clauses.append('(filename ILIKE %s OR batch_id ILIKE %s OR tab ILIKE %s)')
+            like = '%' + q + '%'; params += [like, like, like]
+        if clauses:
+            sql += ' WHERE ' + ' AND '.join(clauses)
+        sql += ' ORDER BY created_at DESC LIMIT 2000'
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+    total = len(rows)
+    total_bytes = sum((r['bytes'] or 0) for r in rows)
+    tab_label = {'amazon': 'Amazon', 'thirdparty': '3rd-Party',
+                 'easyship': 'Easy Ship', 'evri_direct': 'Evri Direct'}
+
+    def esc(s):
+        return html_module.escape(str(s if s is not None else ''))
+
+    # Group rows by local date.
+    groups, order = {}, []
+    for r in rows:
+        dt = r['created_at']
+        if dt is not None:
+            dt = dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=ZoneInfo('UTC')).astimezone(tz)
+        day = dt.strftime('%A %d %b %Y') if dt else 'Unknown date'
+        if day not in groups:
+            groups[day] = []; order.append(day)
+        groups[day].append((r, dt))
+
+    body = []
+    for day in order:
+        body.append('<h2 class="day">' + esc(day) + '</h2>')
+        body.append('<table>')
+        body.append('<tr><th>Time</th><th>Tab</th><th>Batch</th><th>File</th>'
+                    '<th>Size</th><th></th></tr>')
+        for r, dt in groups[day]:
+            tm = dt.strftime('%H:%M') if dt else ''
+            kb = (r['bytes'] or 0) / 1024.0
+            size = (f'{kb/1024:.1f} MB' if kb >= 1024 else f'{kb:.0f} KB')
+            is_curtain = str(r['job_id']).endswith('_curtains')
+            tabname = tab_label.get(r['tab'], esc(r['tab']))
+            if is_curtain:
+                tabname += ' 🪟'
+            body.append(
+                '<tr>'
+                f'<td>{esc(tm)}</td>'
+                f'<td>{tabname}</td>'
+                f'<td>{esc(r["batch_id"])}</td>'
+                f'<td class="fn">{esc(r["filename"])}</td>'
+                f'<td>{size}</td>'
+                f'<td><a class="dl" href="/download/{esc(r["job_id"])}">Download</a></td>'
+                '</tr>')
+        body.append('</table>')
+    if not rows:
+        body.append('<p class="empty">No label files found'
+                    + (' for that search.' if (q or tab_filter != 'all') else '.') + '</p>')
+
+    def tab_link(t, label):
+        on = ' style="font-weight:bold;text-decoration:underline;"' if tab_filter == t else ''
+        qq = ('&q=' + html_module.escape(q)) if q else ''
+        return f'<a href="/label-archive?tab={t}{qq}"{on}>{label}</a>'
+
+    total_size = (f'{total_bytes/1048576:.1f} MB' if total_bytes >= 1048576
+                  else f'{total_bytes/1024:.0f} KB')
+
+    return f'''<!DOCTYPE html>
+<html><head><title>Label Archive</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body {{ font-family: sans-serif; background: #f5f4f0; margin: 0; padding: 1.5rem; }}
+  h1 {{ font-size: 1.4rem; margin: 0 0 0.25rem; }}
+  .sub {{ color: #666; font-size: 13px; margin-bottom: 1rem; }}
+  h2.day {{ font-size: 1.05rem; margin: 1.4rem 0 0.4rem; border-bottom: 2px solid #333; padding-bottom: 2px; }}
+  table {{ border-collapse: collapse; width: 100%; max-width: 760px; background: #fff; margin-bottom: 0.5rem; }}
+  th, td {{ text-align: left; padding: 7px 10px; border-bottom: 1px solid #e5e3de; font-size: 13px; }}
+  th {{ background: #efece5; }}
+  td.fn {{ font-family: monospace; font-size: 12px; color: #444; }}
+  a.dl {{ background: #1a1916; color: #fff; padding: 4px 12px; border-radius: 5px; text-decoration: none; font-size: 12px; white-space: nowrap; }}
+  a.dl:hover {{ background: #000; }}
+  .bar {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 1rem; }}
+  .tabs a {{ margin-right: 14px; color: #2563eb; text-decoration: none; font-size: 13px; }}
+  form.search {{ display: inline; }}
+  form.search input {{ padding: 6px 8px; border: 1px solid #ccc; border-radius: 5px; font-size: 13px; width: 200px; }}
+  form.search button {{ padding: 6px 12px; font-size: 13px; cursor: pointer; border-radius: 5px; border: 1px solid #ccc; background:#fff; }}
+  .empty {{ color: #777; }}
+  a.home {{ color:#2563eb; text-decoration:none; font-size:13px; }}
+</style></head>
+<body>
+  <a class="home" href="/">&larr; Back</a>
+  <h1>Label Archive</h1>
+  <div class="sub">{total} file(s) · {total_size} · kept for {LABEL_RETENTION_DAYS} days</div>
+  <div class="bar">
+    <form class="search" method="get" action="/label-archive">
+      <input type="hidden" name="tab" value="{esc(tab_filter)}">
+      <input type="text" name="q" value="{esc(q)}" placeholder="Search SKU batch / file / tab…">
+      <button type="submit">Search</button>
+    </form>
+    {'<a href="/label-archive?tab=' + esc(tab_filter) + '">clear search</a>' if q else ''}
+  </div>
+  <div class="tabs">
+    {tab_link('all', 'All')} {tab_link('amazon', 'Amazon')} {tab_link('thirdparty', '3rd-Party')} {tab_link('easyship', 'Easy Ship')} {tab_link('evri_direct', 'Evri Direct')}
+  </div>
+  {''.join(body)}
+</body></html>'''
 
 
 # ── ADMIN ROUTES ──────────────────────────────────────────────────────────────
