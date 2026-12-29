@@ -856,7 +856,29 @@ def draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h=None, page
     c.drawString(inset, inset, text)
 
 
-def create_evri_overlay(items, order_id, page_num, total_pages, batch_id, page_w, page_h, warn=False):
+def _fit_sku_text(c, text, font, fs, max_w):
+    """Make an SKU string fit the width it has on the label.
+
+    Returns (display_text, overflowed). If it already fits at font size `fs`,
+    returns it unchanged. If not, it trims from the end and adds an ellipsis so
+    it stays inside its box instead of running over the barcode or off the edge,
+    and reports overflowed=True so the caller can flag the label 'CHECK SKU'.
+
+    This is what catches CSV-merged multi-item SKUs (two SKUs joined with '+',
+    e.g. 6004-GY-90108+6004-BR-6690) that are too long to show in full — rather
+    than silently printing a cut-off SKU, the label is flagged for a check."""
+    if not text:
+        return text, False
+    if c.stringWidth(text, font, fs) <= max_w:
+        return text, False
+    ell = '\u2026'
+    t = text
+    while t and c.stringWidth(t + ell, font, fs) > max_w:
+        t = t[:-1]
+    return (t + ell if t else text[:1]), True
+
+
+def create_evri_overlay(items, order_id, page_num, total_pages, batch_id, page_w, page_h, warn=False, meta=None):
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
     c.setFillColorRGB(0, 0, 0)
@@ -879,6 +901,9 @@ def create_evri_overlay(items, order_id, page_num, total_pages, batch_id, page_w
         while c.stringWidth(text, 'Helvetica', fs) > max_w and fs > 5:
             fs -= 0.5
         c.setFont('Helvetica', fs)
+        text, cut = _fit_sku_text(c, text, 'Helvetica', fs, max_w)
+        if cut and meta is not None:
+            meta['overflow'] = True
         c.drawString(x_start, y, text)
 
     if order_id:
@@ -905,7 +930,7 @@ def create_evri_overlay(items, order_id, page_num, total_pages, batch_id, page_w
     return packet
 
 
-def create_royal_mail_overlay(items, order_id, page_num, total_pages, batch_id, page_w, page_h, warn=False):
+def create_royal_mail_overlay(items, order_id, page_num, total_pages, batch_id, page_w, page_h, warn=False, meta=None):
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
     c.setFillColorRGB(0, 0, 0)
@@ -928,6 +953,9 @@ def create_royal_mail_overlay(items, order_id, page_num, total_pages, batch_id, 
         while c.stringWidth(text, 'Helvetica-Bold', fs) > page_w - 16 and fs > 5:
             fs -= 0.5
         c.setFont('Helvetica-Bold', fs)
+        text, cut = _fit_sku_text(c, text, 'Helvetica-Bold', fs, page_w - 16)
+        if cut and meta is not None:
+            meta['overflow'] = True
         c.drawString(8, y, text)
 
     if order_id:
@@ -1163,23 +1191,27 @@ def run_job(job_id, pdf_files, tmpdir):
             page_added = True
             # Stamp is best-effort: a stamp failure must not drop the label.
             stamp_err = None
+            stamp_meta = {}
             try:
                 if entry['rm_label']:
                     overlay_buf = create_royal_mail_overlay(
                         entry['items'], entry['order_id'],
-                        page_num, total_pages, batch_id, pw, ph, warn=warn)
+                        page_num, total_pages, batch_id, pw, ph, warn=warn, meta=stamp_meta)
                 else:
                     overlay_buf = create_evri_overlay(
                         entry['items'], entry['order_id'],
-                        page_num, total_pages, batch_id, pw, ph, warn=warn)
+                        page_num, total_pages, batch_id, pw, ph, warn=warn, meta=stamp_meta)
                 added.merge_page(PdfReader(overlay_buf).pages[0])
             except Exception as se:
                 stamp_err = str(se)
                 print(f"Amazon stamp failed p{page_num} ({entry['file']}): {se}")
 
+            sku_cut = stamp_meta.get('overflow', False)
             warn_reason = []
             if not entry['qty_confident']:
                 warn_reason.append('qty unconfirmed')
+            if sku_cut:
+                warn_reason.append('SKU too long to fit — check full SKU')
             if stamp_err:
                 warn_reason.append('stamp skipped (' + stamp_err + ')')
 
@@ -1188,7 +1220,7 @@ def run_job(job_id, pdf_files, tmpdir):
                 'items': entry['items'], 'order_id': entry['order_id'],
                 'page': page_num, 'batch': batch_id,
                 'carrier': 'Royal Mail' if entry['rm_label'] else 'Evri',
-                'needs_check': warn or bool(stamp_err),
+                'needs_check': warn or bool(stamp_err) or sku_cut,
                 'warn_reason': ' | '.join(warn_reason) if warn_reason else None
             })
         except Exception as e:
@@ -1275,9 +1307,11 @@ def extract_thirdparty_items(plumb_page):
     return items
 
 
-def create_thirdparty_overlay(items, page_w, page_h, page_num=None, total_pages=None, batch_id=None):
+def create_thirdparty_overlay(items, page_w, page_h, page_num=None, total_pages=None, batch_id=None, meta=None):
     """Compact SKU/qty box drawn into the empty band inside the label.
-    No header; one row per SKU; grows downward and auto-shrinks to fit the band."""
+    No header; one row per SKU; grows downward and auto-shrinks to fit the band.
+    A too-long SKU is ellipsis-trimmed and meta['overflow'] set so the caller
+    can flag the label for a check."""
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
     draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h, page_w)
@@ -1329,8 +1363,12 @@ def create_thirdparty_overlay(items, page_w, page_h, page_num=None, total_pages=
     c.setFillColorRGB(0, 0, 0)
     c.setFont(FONT, row_fs)
     ry = by1 - pad - row_fs
+    sku_max_w = bw - pad * 2 - gap - mqty
     for s, q in items:
-        c.drawString(bx0 + pad, ry, s)
+        label, cut = _fit_sku_text(c, s, FONT, row_fs, sku_max_w)
+        if cut and meta is not None:
+            meta['overflow'] = True
+        c.drawString(bx0 + pad, ry, label)
         c.drawRightString(bx1 - pad, ry, str(q))
         ry -= lh
 
@@ -1528,7 +1566,7 @@ def parse_easyship_items(raw_line):
 
 
 def create_easyship_overlay(items, page_w, page_h, page_num=None, total_pages=None,
-                            batch_id=None, sku_box=None):
+                            batch_id=None, sku_box=None, meta=None):
     """SKU/Qty stamp for an Easy Ship label, drawn INLINE on the sender line \u2014
     on the same line as "M 4 MART LIMITED", in the gap before "Marketplace" \u2014
     rather than in a separate box above it.
@@ -1542,7 +1580,11 @@ def create_easyship_overlay(items, page_w, page_h, page_num=None, total_pages=No
     lands on the sender line wherever that line ended up after scaling.
     band_bottom is the lowest y the list may reach (just above the barcode
     block); the font shrinks until the whole list fits that band and each
-    line fits the gap width."""
+    line fits the gap width.
+
+    If the list still can't fit (too many items, or a too-long SKU), it is
+    trimmed to what fits with a '+N more - CHECK' marker / ellipsis and
+    meta['overflow'] is set so the caller flags the label."""
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
     draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h, page_w)
@@ -1571,12 +1613,26 @@ def create_easyship_overlay(items, page_w, page_h, page_num=None, total_pages=No
             break
         fs -= 0.25
 
+    # Cap to the number of lines that fit the band height; mark overflow if the
+    # list doesn't all fit, and show a "+N more - CHECK" line instead of the last.
+    line_h = fs * 1.15
+    max_lines = max(1, int(avail_h / line_h) + 1)
+    if len(lines) > max_lines:
+        if meta is not None:
+            meta['overflow'] = True
+        keep = max(max_lines - 1, 1)
+        more = len(lines) - keep
+        lines = lines[:keep] + ['+' + str(more) + ' more - CHECK']
+
     c.setFillColorRGB(0, 0, 0)
     c.setFont(FONT, fs)
     ry = baseline
     for l in lines:
-        c.drawString(x0, ry, l)
-        ry -= fs * 1.15
+        disp, cut = _fit_sku_text(c, l, FONT, fs, avail_w)
+        if cut and meta is not None:
+            meta['overflow'] = True
+        c.drawString(x0, ry, disp)
+        ry -= line_h
 
     c.save()
     packet.seek(0)
@@ -1723,19 +1779,23 @@ def process_easyship(job_id, pdf_files, tmpdir):
             # Stamp is best-effort: if it fails, the un-stamped label still
             # goes out rather than the whole batch being lost.
             stamp_err = None
+            stamp_meta = {}
             try:
                 ov = create_easyship_overlay(overlay_rows, ES_OUT_W_PT, ES_OUT_H_PT,
                                              page_num=i + 1, total_pages=len(included_entries),
                                              batch_id=run_label,
                                              sku_box=(sku_x0, sku_x1, sku_y, sku_cap_h,
-                                                      sku_band_bottom))
+                                                      sku_band_bottom), meta=stamp_meta)
                 added.merge_page(PdfReader(ov).pages[0])
             except Exception as se:
                 stamp_err = str(se)
                 print(f"ES stamp failed p{i+1} ({fname}): {se}")
 
             has_sku = bool(ent['items'])
+            sku_cut = stamp_meta.get('overflow', False)
             warn = None if has_sku else 'could not read SKU/Qty line'
+            if sku_cut:
+                warn = (warn + '; ' if warn else '') + 'SKU list too long to fit — check all items'
             if stamp_err:
                 warn = (warn + '; ' if warn else '') + 'stamp skipped (' + stamp_err + ')'
             results.append({
@@ -1743,7 +1803,7 @@ def process_easyship(job_id, pdf_files, tmpdir):
                 'items': ent['items'] or [{'sku': '(no SKU read)', 'qty': '?'}],
                 'order_id': '', 'page': i + 1, 'batch': run_label,
                 'carrier': 'Evri · Easy Ship',
-                'needs_check': (not has_sku) or bool(stamp_err),
+                'needs_check': (not has_sku) or bool(stamp_err) or sku_cut,
                 'warn_reason': warn,
                 'is_curtain': is_curtain
             })
@@ -1926,17 +1986,21 @@ def process_thirdparty(job_id, pdf_files, tmpdir):
             overlay_rows = [(it['sku'], it['qty']) for it in ent['items']] if ent['items'] else []
             # Stamp is best-effort: a stamp failure must not drop the label.
             stamp_err = None
+            stamp_meta = {}
             try:
                 ov = create_thirdparty_overlay(overlay_rows, pw, target_h,
                                                page_num=i + 1, total_pages=len(included_entries),
-                                               batch_id=run_label)
+                                               batch_id=run_label, meta=stamp_meta)
                 new_page.merge_page(PdfReader(ov).pages[0])
             except Exception as se:
                 stamp_err = str(se)
                 print(f"TP stamp failed p{i+1} ({fname}): {se}")
 
             has_sku = bool(ent['items'])
+            sku_cut = stamp_meta.get('overflow', False)
             warn = None if has_sku else 'no SKU found on label'
+            if sku_cut:
+                warn = (warn + '; ' if warn else '') + 'SKU too long to fit — check full SKU'
             if stamp_err:
                 warn = (warn + '; ' if warn else '') + 'stamp skipped (' + stamp_err + ')'
             results.append({
@@ -1944,7 +2008,7 @@ def process_thirdparty(job_id, pdf_files, tmpdir):
                 'items': ent['items'] or [{'sku': '(no SKU on label)', 'qty': '?'}],
                 'order_id': '', 'page': i + 1, 'batch': run_label,
                 'carrier': 'Evri · 3rd-party',
-                'needs_check': (not has_sku) or bool(stamp_err),
+                'needs_check': (not has_sku) or bool(stamp_err) or sku_cut,
                 'postcode': ent['postcode']['postcode'],
                 'warn_reason': warn
             })
@@ -2426,10 +2490,14 @@ def extract_evri_direct_items(plumb_page):
     return items
 
 
-def create_evri_direct_overlay(items, page_w, page_h, page_num=None, total_pages=None, batch_id=None):
+def create_evri_direct_overlay(items, page_w, page_h, page_num=None, total_pages=None, batch_id=None, meta=None):
     """Stamp SKU/Qty onto an Evri Direct label in the sender area at the top.
     Similar to the 3rd-party overlay but positioned at the very top of the
-    label (the sender/logo region) instead of mid-label."""
+    label (the sender/logo region) instead of mid-label.
+
+    If a SKU is too long to fit even after shrinking (typically a CSV-merged
+    multi-item SKU joined with '+'), it is ellipsis-trimmed to stay inside its
+    box and meta['overflow'] is set True so the caller flags the label."""
     packet = io.BytesIO()
     c = canvas.Canvas(packet, pagesize=(page_w, page_h))
     draw_label_batch_stamp(c, page_num, total_pages, batch_id, page_h, page_w)
@@ -2470,7 +2538,20 @@ def create_evri_direct_overlay(items, page_w, page_h, page_num=None, total_pages
         lh = row_fs + 2.5
         msku, mqty = max_widths(row_fs)
 
-    th = min(pad + n * lh + pad, band_h)
+    # How many item lines actually fit in the band at this font. If there are
+    # more items than fit (e.g. a 6-item order), show what fits and replace the
+    # last line with a "+N more — CHECK" marker so nothing is silently dropped.
+    max_lines = max(1, int((band_h - pad * 2) // lh))
+    if len(items) > max_lines:
+        if meta is not None:
+            meta['overflow'] = True
+        visible = list(items[:max_lines - 1])
+        more = len(items) - len(visible)
+        draw_rows = visible + [('+' + str(more) + ' more - CHECK', '')]
+    else:
+        draw_rows = list(items)
+
+    th = min(pad + len(draw_rows) * lh + pad, band_h)
 
     # Draw background box
     c.setLineWidth(0.8)
@@ -2480,10 +2561,16 @@ def create_evri_direct_overlay(items, page_w, page_h, page_num=None, total_pages
     c.setFont(FONT, row_fs)
 
     ry = by_top - pad - row_fs
-    for s, q in items:
+    # Width the SKU may occupy before it would collide with the right-aligned qty.
+    sku_max_w = bw - pad * 2 - gap - mqty
+    for s, q in draw_rows:
         label = s if s else '(no SKU)'
+        label, cut = _fit_sku_text(c, label, FONT, row_fs, sku_max_w)
+        if cut and meta is not None:
+            meta['overflow'] = True
         c.drawString(bx0 + pad, ry, label)
-        c.drawRightString(bx1 - pad, ry, str(q))
+        if q != '':
+            c.drawRightString(bx1 - pad, ry, str(q))
         ry -= lh
 
     c.save()
@@ -2641,17 +2728,21 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
             page_added = True
             # Stamp is best-effort: a stamp failure must not drop the label.
             stamp_err = None
+            stamp_meta = {}
             try:
                 ov = create_evri_direct_overlay(overlay_rows, pw, ph,
                                                 page_num=i + 1, total_pages=total_count,
-                                                batch_id=run_label)
+                                                batch_id=run_label, meta=stamp_meta)
                 added.merge_page(PdfReader(ov).pages[0])
             except Exception as se:
                 stamp_err = str(se)
                 print(f"ED stamp failed p{i+1} ({fname}): {se}")
 
             has_sku = any(it['sku'] and it['sku'] != '(no SKU)' for it in ent['items'])
+            sku_cut = stamp_meta.get('overflow', False)
             warn = None if has_sku else 'no SKU found on packing slip'
+            if sku_cut:
+                warn = (warn + '; ' if warn else '') + 'SKU too long to fit — check full SKU (may be multiple items)'
             if stamp_err:
                 warn = (warn + '; ' if warn else '') + 'stamp skipped (' + stamp_err + ')'
             results.append({
@@ -2659,7 +2750,7 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
                 'items': ent['items'] or [{'sku': '(no SKU)', 'qty': '?'}],
                 'order_id': '', 'page': i + 1, 'batch': run_label,
                 'carrier': 'Evri · Direct',
-                'needs_check': (not has_sku) or bool(stamp_err),
+                'needs_check': (not has_sku) or bool(stamp_err) or sku_cut,
                 'postcode': ent['postcode']['postcode'],
                 'warn_reason': warn,
                 'is_curtain': is_curtain
@@ -2966,6 +3057,93 @@ def download_tracking(job_id, channel):
         mime = 'text/csv'
     return send_file(io.BytesIO(bytes(file_data)), as_attachment=True,
                      download_name=filename, mimetype=mime)
+
+
+@app.route('/tracking-archive')
+def tracking_archive():
+    """Every tracking-upload file (Tesco xlsx / B&Q csv) ever generated, newest
+    first, grouped by day, each with a download link. Tracking files are kept
+    permanently (never swept), so this recovers a CSV whose results page was
+    lost — e.g. if the page refreshed before it was downloaded. Server-rendered,
+    so it needs no front-end change."""
+    tz = ZoneInfo('Europe/London')
+    try:
+        conn = get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        # Join to label_files for the batch id when it's still in the 31-day
+        # window; older runs just show no batch id.
+        cur.execute('''
+            SELECT tf.job_id, tf.channel, tf.filename, tf.order_count, tf.created_at,
+                   lf.batch_id
+            FROM tracking_files tf
+            LEFT JOIN label_files lf ON lf.job_id = tf.job_id
+            ORDER BY tf.created_at DESC
+            LIMIT 2000
+        ''')
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+    def esc(s):
+        return html_module.escape(str(s if s is not None else ''))
+
+    chan_label = {'tesco': 'Tesco', 'bnq': 'B&Q'}
+    groups, order = {}, []
+    for r in rows:
+        dt = r['created_at']
+        if dt is not None:
+            dt = dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=ZoneInfo('UTC')).astimezone(tz)
+        day = dt.strftime('%A %d %b %Y') if dt else 'Unknown date'
+        if day not in groups:
+            groups[day] = []; order.append(day)
+        groups[day].append((r, dt))
+
+    body = []
+    for day in order:
+        body.append('<h2 class="day">' + esc(day) + '</h2>')
+        body.append('<table><tr><th>Time</th><th>Channel</th><th>Batch</th>'
+                    '<th>Orders</th><th>File</th><th></th></tr>')
+        for r, dt in groups[day]:
+            tm = dt.strftime('%H:%M') if dt else ''
+            body.append(
+                '<tr>'
+                f'<td>{esc(tm)}</td>'
+                f'<td>{esc(chan_label.get(r["channel"], r["channel"]))}</td>'
+                f'<td>{esc(r["batch_id"]) if r["batch_id"] else "—"}</td>'
+                f'<td>{esc(r["order_count"])}</td>'
+                f'<td class="fn">{esc(r["filename"])}</td>'
+                f'<td><a class="dl" href="/download-tracking/{esc(r["job_id"])}/{esc(r["channel"])}">Download</a></td>'
+                '</tr>')
+        body.append('</table>')
+    if not rows:
+        body.append('<p class="empty">No tracking files yet.</p>')
+
+    return f'''<!DOCTYPE html>
+<html><head><title>Tracking Archive</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body {{ font-family: sans-serif; background: #f5f4f0; margin: 0; padding: 1.5rem; }}
+  h1 {{ font-size: 1.4rem; margin: 0 0 0.25rem; }}
+  .sub {{ color: #666; font-size: 13px; margin-bottom: 1rem; }}
+  h2.day {{ font-size: 1.05rem; margin: 1.4rem 0 0.4rem; border-bottom: 2px solid #333; padding-bottom: 2px; }}
+  table {{ border-collapse: collapse; width: 100%; max-width: 760px; background: #fff; margin-bottom: 0.5rem; }}
+  th, td {{ text-align: left; padding: 7px 10px; border-bottom: 1px solid #e5e3de; font-size: 13px; }}
+  th {{ background: #efece5; }}
+  td.fn {{ font-family: monospace; font-size: 12px; color: #444; }}
+  a.dl {{ background: #1a7f37; color: #fff; padding: 4px 12px; border-radius: 5px; text-decoration: none; font-size: 12px; white-space: nowrap; }}
+  a.dl:hover {{ background: #15682d; }}
+  .empty {{ color: #777; }}
+  a.home {{ color:#2563eb; text-decoration:none; font-size:13px; }}
+</style></head>
+<body>
+  <a class="home" href="/">&larr; Back</a>
+  <h1>Tracking Archive</h1>
+  <div class="sub">{len(rows)} tracking file(s) · kept permanently · Tesco &amp; B&amp;Q</div>
+  {''.join(body)}
+</body></html>'''
+
 
 # ── SKU DIMENSIONS LOOKUP ────────────────────────────────────────────────────
 
