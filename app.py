@@ -25,7 +25,16 @@ jobs_lock = threading.Lock()
 # re-upload of the same file(s) replaces its pick-list totals instead of adding
 # them again. Cleared when the job finishes.
 batch_fingerprints = {}
+# job_id -> forced owner (e.g. 'USMAN') when the upload came from Usman's login,
+# so every line of that upload is counted as his regardless of SKU. Set in
+# upload(), read by the processors, cleared when the job finishes.
+job_force_owner = {}
 ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', 'M4Mart2026')
+USMAN_PASSWORD = os.environ.get('USMAN_PASSWORD', 'Usman2026')
+# Faraz's own front-door password for the main app. Defaults to the admin
+# password so there's one password to remember; set MAIN_PASSWORD on Railway to
+# make it different.
+MAIN_PASSWORD = os.environ.get('MAIN_PASSWORD') or ADMIN_PASSWORD
 DATABASE_URL = os.environ.get('DATABASE_URL')
 WEBSITE_URL = 'pillowfactory.co.uk'
 
@@ -169,10 +178,48 @@ def init_db():
                 UNIQUE (file_hash, tab)
             )
         ''')
+        # Owner (USMAN) Amazon-SKU → our-code map. Ownership of a processed line
+        # is decided here by the Amazon SKU. Seeded from OWNER_SKU_SEED on every
+        # startup (seed_owner_skus). `collides` flags an Amazon SKU that is also
+        # one of Faraz's confirmed aliases (should be none; surfaced in /admin).
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS owner_skus (
+                normalized_key TEXT PRIMARY KEY,
+                amazon_sku TEXT NOT NULL,
+                our_code TEXT NOT NULL,
+                owner TEXT NOT NULL DEFAULT 'USMAN',
+                note TEXT NOT NULL DEFAULT '',
+                collides BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMP NOT NULL DEFAULT NOW()
+            )
+        ''')
+        # Owner tag on each pick-list line so Usman's volumes are counted and
+        # billed separately. NULL = Faraz's own (legacy rows + default).
+        cur.execute("ALTER TABLE pick_list_entries ADD COLUMN IF NOT EXISTS owner TEXT")
+        # Evri Direct label-provision log — the billing record for postage Faraz
+        # provides to Usman. One row per Evri Direct label belonging to USMAN:
+        # order number + tracking number + service (Next Day / Standard). Kept
+        # permanently (never auto-deleted) so Faraz can charge by any date range.
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS usman_evri_labels (
+                id SERIAL PRIMARY KEY,
+                job_id TEXT,
+                batch_id TEXT,
+                order_id TEXT,
+                tracking_number TEXT,
+                service TEXT NOT NULL DEFAULT 'Standard',
+                our_codes TEXT NOT NULL DEFAULT '',
+                qty INTEGER NOT NULL DEFAULT 0,
+                mixed BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                UNIQUE (order_id, tracking_number)
+            )
+        ''')
         conn.commit()
         cur.close()
         conn.close()
         print("Database initialised")
+        seed_owner_skus()
     except Exception as e:
         print(f"DB init error: {e}")
 
@@ -234,7 +281,9 @@ def cleanup_old_pick_list_entries():
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("DELETE FROM pick_list_entries WHERE created_at < NOW() - INTERVAL '3 months'")
+        # USMAN rows are the billing record — never auto-deleted.
+        cur.execute("DELETE FROM pick_list_entries WHERE created_at < NOW() - INTERVAL '3 months'"
+                    " AND (owner IS NULL OR owner <> 'USMAN')")
         conn.commit()
         cur.close()
         conn.close()
@@ -347,9 +396,10 @@ def save_pick_list_entries(job_id, tab, batch_id, pick_list):
                         (batch_fp, tab))
         for entry in pick_list:
             cur.execute('''
-                INSERT INTO pick_list_entries (job_id, tab, batch_id, sku, qty, batch_fp)
-                VALUES (%s, %s, %s, %s, %s, %s)
-            ''', (job_id, tab, batch_id, entry['sku'], entry['qty'], batch_fp))
+                INSERT INTO pick_list_entries (job_id, tab, batch_id, sku, qty, batch_fp, owner)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ''', (job_id, tab, batch_id, entry['sku'], entry['qty'], batch_fp,
+                  entry.get('owner', OWNER_ME)))
         conn.commit()
         cur.close()
         conn.close()
@@ -370,7 +420,20 @@ def save_pick_list_entries(job_id, tab, batch_id, pick_list):
 
 def normalize_sku_key(sku):
     """Build the lookup key used for alias matching.
-    Strips all symbols except + and -, then collapses runs of + or - into one."""
+    Strips all symbols except + - and . , then collapses runs of + or - into one.
+    The dot is preserved so codes like D13.5T (duvet 13.5 tog) keep their meaning
+    instead of becoming D135T. Backward compatibility with aliases stored before
+    the dot was preserved is handled in get_canonical_sku() via legacy_sku_key()."""
+    if not sku:
+        return ''
+    key = re.sub(r'[^A-Za-z0-9+\-.]', '', sku).upper()
+    key = re.sub(r'\+{2,}', '+', key)
+    key = re.sub(r'-{2,}', '-', key)
+    return key
+
+def legacy_sku_key(sku):
+    """The pre-dot-preservation key (dots stripped). Used only as a fallback so
+    aliases confirmed before normalize_sku_key kept dots still resolve."""
     if not sku:
         return ''
     key = re.sub(r'[^A-Za-z0-9+\-]', '', sku).upper()
@@ -426,6 +489,24 @@ def get_canonical_sku(raw_sku):
             conn.close()
             return row['canonical_sku'], True
 
+        # --- Legacy-key fallback (dots stripped) ---
+        # Aliases confirmed before normalize_sku_key() preserved the dot were
+        # stored under a dot-stripped key. If the current key differs, try the
+        # legacy form so those older mappings keep resolving.
+        lkey = legacy_sku_key(raw_sku)
+        if lkey and lkey != key:
+            cur.execute('SELECT canonical_sku FROM sku_aliases WHERE normalized_key = %s LIMIT 1', (lkey,))
+            lrow = cur.fetchone()
+            if lrow:
+                cur.execute('''
+                    UPDATE sku_aliases SET last_seen = NOW(), times_seen = times_seen + 1
+                    WHERE normalized_key = %s AND canonical_sku = %s
+                ''', (lkey, lrow['canonical_sku']))
+                conn.commit()
+                cur.close()
+                conn.close()
+                return lrow['canonical_sku'], True
+
         # --- Fuzzy 0↔O / 5↔S fallback ---
         # Only fires when exact lookup found nothing. Generates candidates by
         # swapping these two known OCR-error pairs and checks if any single
@@ -476,6 +557,555 @@ def get_canonical_sku(raw_sku):
     except Exception as e:
         print(f"SKU alias lookup error: {e}")
         return raw_sku, False
+
+
+# ── OWNER (USMAN) SKUs ────────────────────────────────────────────────────────
+# A second owner (USMAN) whose orders Faraz fulfils through his own account.
+# Ownership is decided by the *Amazon SKU* (the raw code read off the label /
+# slip), NOT by the short "our code" — because the same physical product can be
+# sold by both owners under the same our-code but different Amazon SKUs. When a
+# read SKU matches one of Usman's Amazon SKUs we (a) stamp OUR code on the label
+# just like Faraz's own, and (b) tag that line's record as USMAN so his volumes
+# are counted and billed separately. Everything else stays Faraz's, untouched.
+#
+# OWNER_SKU_SEED is loaded from "Usman SKU codes v11.xlsx" and upserted into the
+# owner_skus table on startup (seed_owner_skus), so a GitHub deploy loads it with
+# no shell step. Add later lists the same way (append to the seed) or via the
+# /admin/owner-skus page.
+OWNER_USMAN = 'USMAN'
+OWNER_ME = 'ME'
+
+# (amazon_sku, our_code, note) — auto-generated from the v16 workbook, 428 rows.
+OWNER_SKU_SEED = [
+    ('YN-NA9X-P4C5', 'B-FLT-BL-D', ''),
+    ('5C-J9PY-ZEGG', 'B-FLT-BL-S', ''),
+    ('BU-CFYH-8FLA', 'B-FLT-CR-D', ''),
+    ('QL-3H5J-EJ3V', 'B-FLT-LC-D', ''),
+    ('VL-5PB1-FT0H', 'B-FLT-PK-D', ''),
+    ('BP-O3QJ-ZMC0', 'B-FLT-WH-D', ''),
+    ('IL-47WU-41P2', 'B-FLT-WH-K', ''),
+    ('38-JZDC-JSA0', 'B-SET-WH-K', 'CHECK: title says Fitted/Flat, variation does not say which'),
+    ('6H-ZKS2-13H1', 'BLST-D+GRY', ''),
+    ('PK-92R1-A87Y', 'BLST-D+PK', ''),
+    ('YQ-67GV-PMEW', 'BLST-K+PK', ''),
+    ('QO-039B-0D3F', 'BLST-S+BK', ''),
+    ('HT-91HN-UXHP', 'BLST-S+CR', ''),
+    ('FW-ITPE-QLXR', 'BLST-SD+WN', ''),
+    ('H1-D841-E3Y0', 'BLST-SK+LA', ''),
+    ('TE-GXLC-3UMZ', 'BLST-SK+WN', ''),
+    ('DA-95OB-FL3V', 'BOX-P2', ''),
+    ('8H-FB5Q-P02R', 'BOX-P4', ''),
+    ('Q6-SYZE-H6NH', 'D13.5T-D', ''),
+    ('IF-BYS5-TS6F', 'T200-FLT-PK-D', ''),
+    ('UF-5ZXV-RTPU', 'T200-FLT-WH-S', ''),
+    ('TC-VQ2U-RSBW', 'FLT-BR-D', ''),
+    ('FD-V81X-APAN', 'FLT-BR-S', ''),
+    ('7Z-P78L-4QP2', 'FLT-FU-D', ''),
+    ('FLAT-KFUSH-FBA', 'FLT-FU-K', ''),
+    ('H2-49VE-2AHH', 'FLT-FU-S', ''),
+    ('28-1QA2-ECYJ', 'FLT-SL-SK', ''),
+    ('EV-U9B7-1A9H', 'FLT-LC-D', ''),
+    ('1C-MI74-OWN2', 'FLT-LC-K', ''),
+    ('5J-XQ19-ABCG', 'FLT-LM-D', ''),
+    ('LM-3Q7G-QXUL', 'FLT-MB-SK', ''),
+    ('E9-6R7R-TPR5', 'FLT-MG-D', ''),
+    ('U2-QEMD-B7D4', 'FLT-MG-S', ''),
+    ('B4-CGEN-P5CG', 'FLT-NV-SK', ''),
+    ('60-4TOJ-74KZ', 'FLT-PK-D', ''),
+    ('PL-2RHE-53WQ', 'FLT-PK-K', ''),
+    ('2P-AV4I-1QQJ', 'FLT-PK-S', ''),
+    ('O4-4EGX-MUM7', 'FLT-PLM-S', ''),
+    ('L7-0MOD-YQE1', 'FLT-RBL-D', ''),
+    ('4Z-EJT4-CYYO', 'FLT-RBL-S', ''),
+    ('AU-9EWI-XWJ1', 'FLT-TL-D', ''),
+    ('1O-OHJB-95SQ', 'FLT-TL-K', ''),
+    ('05-XF1L-X1JW', 'FLT-WH-K', ''),
+    ('2O-00W1-8UA1', 'FLT-WH-S', ''),
+    ('AP-SX7M-DR2J', 'FLT-WN-D', ''),
+    ('AN-172I-5U11', 'FM-18X16X3', ''),
+    ('OL-OTNN-6G00', 'FM-18X18X1-P4', ''),
+    ('NQ-MYE9-EL13', 'FM-18X18X2-P4', ''),
+    ('DY-IKVA-H38E', 'FM-18X18X2-P8', ''),
+    ('SY-CLKX-BK6B', 'FM-18X18X4', ''),
+    ('TK-CREE-YNQZ', 'FTD40-BR-D', ''),
+    ('T4-ZAF3-0QOM', 'FTD40-FU-K', ''),
+    ('DFTD-FBA-DLATTE', 'FTD40-LA-D', ''),
+    ('FM-Y662-4ET1', 'FTD40-MG-SK', ''),
+    ('XH-PLAA-CMHL', 'FTD40-PLM-K', ''),
+    ('5H-M8ZX-RNM5', 'FTD40-PLM-S', ''),
+    ('NL-V9W5-IFUG', 'FTD40-PLM-SK', ''),
+    ('QS-IZ23-OJSV', 'FTD40-RBL-S', ''),
+    ('UL-4G6L-IEK3', 'FTD40-RD-SK', ''),
+    ('R2-4CNW-15GX', 'FTD40-TL-D', ''),
+    ('C8-1IXZ-Y1L7', 'FTD40-TL-K', ''),
+    ('T9-VZ3Z-MAOD', 'FTD40-TL-S', ''),
+    ('AZ-VQX5-MVKK', 'FTD40-WH-SD', ''),
+    ('FO-D040-6MGB', 'FTD40-WN-K', ''),
+    ('U3-IHEI-7VHN', 'LNB-S', ''),
+    ('4U-DB6A-IWWE', 'LNB-SD', ''),
+    ('XJ-S6T1-EMLU', 'LNH-S', ''),
+    ('70-JJDR-EOR5', 'PC-RD', ''),
+    ('A2-7OEU-7UZ3', 'T200-PC-PK', 'Listed under a sheet title but the variation is pillowcases only'),
+    ('W7-VHH3-LEZN', 'PC-PLM', 'Listed under a sheet title but the variation is pillowcases only'),
+    ('GW-086B-AYHD', 'PC-TL', 'Listed under a sheet title but the variation is pillowcases only'),
+    ('9G-I7F9-MKMG', 'PC-WN', 'Listed under a sheet title but the variation is pillowcases only'),
+    ('6I-VONB-U825', 'PC-BR', 'Listed under a sheet title but the variation is pillowcases only'),
+    ('Z5-UHZC-PIMF', 'PC-LM', 'Listed under a sheet title but the variation is pillowcases only'),
+    ('5J-5FD7-MX18', 'PTK-LC-SD', ''),
+    ('Z0-F646-64J9', 'PTK-LA-SD', ''),
+    ('QQ-3KCC-BWG4', 'PTK-PK-SD', ''),
+    ('MS-4516-5VWO', 'QLT-P1', ''),
+    ('BHSP2', 'STR-P2', ''),
+    ('BHSP4', 'STR-P4', ''),
+    ('69-7CZH-LJOX', 'VAL-WH-D', ''),
+    ('AJ-5VAM-4EFU', 'GF-D', ''),
+    ('RO-VIK7-TCPZ', 'GF-D', ''),
+    ('RS-56SI-4HLX', 'GF-K', ''),
+    ('PJ-I7U2-CGYS', 'GF-S', ''),
+    ('84-089C-OV5C', 'GF-SD', ''),
+    ('8S-59C5-2SF9', 'GF-SD', ''),
+    ('7Q-V69W-734S', 'GF-K', 'Another SKU of an item already coded'),
+    ('PP-S65Y-L505', 'GF-S', 'Another SKU of an item already coded'),
+    ('AO-SDYH-VUYR', 'FM-18X18X2-P4', 'Another SKU of an item already coded'),
+    ('YM-2SKQ-ACEP', 'FM-18X18X1-P4', 'Another SKU of an item already coded'),
+    ('KX-Z6NI-EHD4', 'STR-P4', 'Another SKU of an item already coded'),
+    ('46-X3MP-26UP', 'FLT-CR-S', 'Added from 2-month report'),
+    ('2J-Q2MI-V96X', 'DRFT-BG-P2', 'Added from 2-month report'),
+    ('LX-A2N6-OG8O', 'DRFT-BG-P2', 'Added from 2-month report'),
+    ('ZR-AK96-Z7K1', 'BLST-K+LA', 'Added from 2-month report'),
+    ('50-7M3Q-NZDU', 'FTD40-RD-D', 'Added from 2-month report'),
+    ('2A-YWZJ-AHIY', 'FTD40-RD-D', 'Added from 2-month report'),
+    ('9H-5X0F-7543', 'BLST-K+GRY', 'Added from 2-month report'),
+    ('6N-C5EG-FPWC', 'D15T-K', 'Added from 2-month report'),
+    ('9O-4KK4-AW2V', 'PC-RD', 'Added from 2-month report'),
+    ('B6-9OLJ-85ZV', 'PC-RD', 'Added from 2-month report'),
+    ('M8-4O0C-QBXF', 'FLT-GRY-D', 'Added from 2-month report'),
+    ('HW-ZUKI-LYRO', 'FTD40-LA-D', 'Another SKU of an item already coded'),
+    ('9Q-W55A-708C', 'FLT-WN-S', 'Added from 2-month report'),
+    ('2M-9EVI-U7F9', 'FLT-PLM-D', 'Added from 2-month report'),
+    ('U7-J92M-W0ME', 'FTD40-RD-K', 'Added from 2-month report'),
+    ('77-E7RN-P1UN', 'FTD40-RD-K', 'Added from 2-month report'),
+    ('FLAT-SBLK-FBA', 'FLT-BK-S', 'Added from 2-month report'),
+    ('J1-DLUG-JPFN', 'FLT-BK-S', 'Added from 2-month report'),
+    ('6T-RRI5-K2JO', 'FLT-TL-SK', 'Added from 2-month report'),
+    ('LP-QYFH-9J1T', 'FLT-WH-D', 'Added from 2-month report'),
+    ('FLAT-DCRM-FBA', 'FLT-CR-D', 'Added from 2-month report'),
+    ('3V-Y86W-LKXD', 'FLT-CR-D', 'Added from 2-month report'),
+    ('H8-2XCK-6IFO', 'FTD40-WN-D', 'Added from 2-month report'),
+    ('FLAT-SPNK-FBA', 'FLT-PK-S', 'Another SKU of an item already coded'),
+    ('7C-Q91K-1ITC', 'FLT-LM-S', 'Added from 2-month report'),
+    ('MF-R7EI-HO2P', 'B-FLT-GRY-D', 'Added from 2-month report'),
+    ('94-5RJI-HWBM', 'B-FLT-GRY-SK', 'Added from 2-month report'),
+    ('OO-DA0J-MXXZ', 'TDY-BR-K', 'Added from 2-month report'),
+    ('VAL4FT-FBA-WHITE', 'VAL-WH-SD', 'Added from 2-month report'),
+    ('ND-96LZ-OEUP', 'VAL-WH-SD', 'Added from 2-month report'),
+    ('V4FT-FBA-BROWN', 'VAL-BR-SD', 'Added from 2-month report'),
+    ('PK-HMPU-1ZCL', 'VAL-BR-SD', 'Added from 2-month report'),
+    ('OY-D88I-34MH', 'BLST-S+PK', 'Added from 2-month report'),
+    ('ZC-9E6I-CHLA', 'BLST-K+CR', 'Added from 2-month report'),
+    ('12-M3IR-A5WE', 'BLST-SD+GRY', 'Added from 2-month report'),
+    ('OQ-71PL-JW7H', 'BLST-D+BK', 'Added from 2-month report'),
+    ('CT-9UNA-WATF', 'BLST-D+LA', 'Added from 2-month report'),
+    ('H2-3Z09-UY6C', 'STR-P2', 'Another SKU of an item already coded'),
+    ('OZ-5DZZ-2RDA', 'FM-20X18X2', 'Added from 2-month report'),
+    ('EF-KUAU-CR66', 'FLT-RBL-SK', 'Added from 2-month report'),
+    ('YB-IHC5-MIIC', 'FLT-FU-K', 'Another SKU of an item already coded'),
+    ('2Y-7ZCS-7GBJ', 'FLT-BR-SK', 'Added from 2-month report'),
+    ('QD-21FF-CKA4', 'FTD40-BK-S', 'Added from 2-month report'),
+    ('FLAT-SRED-FBA', 'FLT-RD-S', 'Added from 2-month report'),
+    ('PQ-UHJP-YRZ5', 'FLT-RD-S', 'Added from 2-month report'),
+    ('SY-4SRO-56SL', 'FTD40-PLM-D', 'Added from 2-month report'),
+    ('HN-XMNG-XIF8', 'FLT-LC-K', 'Another SKU of an item already coded'),
+    ('FLAT-DRED-FBA', 'FLT-RD-D', 'Added from 2-month report'),
+    ('0O-ML3R-VY4R', 'FLT-RD-D', 'Added from 2-month report'),
+    ('5V-8WD7-8SLQ', 'FTD40-RBL-D', 'Added from 2-month report'),
+    ('VD-W3S9-JXHY', 'PC-LA', 'Added from 2-month report'),
+    ('Q3-HB40-K85I', 'PC-LA', 'Added from 2-month report'),
+    ('JK-QOD3-NETT', 'FLT-PCH-D', 'Added from 2-month report'),
+    ('FLAT-SFUSH-FBA', 'FLT-FU-S', 'Another SKU of an item already coded'),
+    ('6H-VBHS-EPZO', 'FLT-CR-SK', 'Added from 2-month report'),
+    ('FLAT-DGRY-FBA', 'FLT-SL-D', 'Added from 2-month report'),
+    ('6X-OR7H-7L8O', 'FLT-SL-D', 'Added from 2-month report'),
+    ('LO-S24O-Z8OB', 'FLT-BK-D', 'Added from 2-month report'),
+    ('RV-DF0R-VDHO', 'FLT-BK-D', 'Added from 2-month report'),
+    ('G5-KPVU-Q74N', 'FLT-WN-SK', 'Added from 2-month report'),
+    ('X3-AHTW-DJKV', 'FLT-SL-K', 'Added from 2-month report'),
+    ('ZA-H7FV-V7I5', 'FLT-SL-K', 'Added from 2-month report'),
+    ('GQ-7L7V-0HEN', 'FTD40-FU-D', 'Added from 2-month report'),
+    ('0P-XK6S-M2OI', 'FLT-LC-S', 'Added from 2-month report'),
+    ('Q2-HES7-W1LP', 'FTD40-BR-K', 'Added from 2-month report'),
+    ('4Q-UH2K-RH0S', 'FTD40-PK-D', 'Added from 2-month report'),
+    ('IP-G5B9-JEJI', 'PC-RBL', 'Added from 2-month report'),
+    ('DFTD-FBA-SCREAM', 'FTD40-CR-S', 'Added from 2-month report'),
+    ('PS-8CHH-5A4D', 'FTD40-CR-S', 'Added from 2-month report'),
+    ('DFTD-FBA-BKING', 'FTD40-BK-K', 'Added from 2-month report'),
+    ('RS-YP4U-TW24', 'FTD40-BK-K', 'Added from 2-month report'),
+    ('UT-1WO8-7CFL', 'FLT-NV-S', 'Added from 2-month report'),
+    ('DFTD-FBA-BDOUBLE', 'FTD40-BK-D', 'Added from 2-month report'),
+    ('16-XD0K-FSI9', 'FTD40-BK-D', 'Added from 2-month report'),
+    ('FLAT-SGRY-FBA', 'FLT-SL-S', 'Added from 2-month report'),
+    ('7Y-PW4Y-VO9U', 'FLT-SL-S', 'Added from 2-month report'),
+    ('WA-2TV3-4V4J', 'FLT-TL-S', 'Added from 2-month report'),
+    ('QU-G5IL-9AIN', 'MNK-CR-K', 'Added from 2-month report'),
+    ('UY-K72M-0R6X', 'MNK-TAN-D', 'Added from 2-month report'),
+    ('P6-A13T-YLY9', 'FLT-FU-D', 'Added from 2-month report'),
+    ('77-0IKH-FUH1', 'B-FLT-WH-S', 'Added from 2-month report'),
+    ('7U-1OZL-47OR', 'B-FLT-PK-S', 'Added from 2-month report'),
+    ('ZQ-G9D3-X0H5', 'B-FLT-BK-D', 'Added from 2-month report'),
+    ('J8-C17W-OX0N', 'B-FLT-GRY-S', 'Added from 2-month report'),
+    ('II-Z2BV-ZQ80', 'B-FLT-GRY-K', 'Added from 2-month report'),
+    ('2Z-PC7S-HJKJ', 'B-SET-WH-K', 'Another SKU of an item already coded'),
+    ('5C-1KHW-ROWM', 'B-SET-RD-K', 'Added from 2-month report'),
+    ('EK-5CGT-UBO3', 'B-SET-RD-K', 'Added from 2-month report'),
+    ('9F-X2TZ-1JTC', 'DRFT-CR-P2', 'Added from 2-month report'),
+    ('K8-0J2B-MHA1', 'DRFT-GN-P2', 'Added from 2-month report'),
+    ('VY-NRP1-C0WJ', 'PC-LM', 'Added from 2-month report'),
+    ('43-ZBYJ-RK1B', 'PTK-LM-K', 'Added from 2-month report'),
+    ('SK-DNH1-N0DT', 'PC-PK', 'Added from 2-month report'),
+    ('AB-B768-LUXM', 'PC-TL', 'Added from 2-month report'),
+    ('VE-RQSF-AW65', 'PC-SL', 'Added from 2-month report'),
+    ('W8-XI41-93SN', 'FTD40-CR-SD', 'Added from 2-month report'),
+    ('HQ-VYPG-I46E', 'FTD40-PUP-SD', 'Added from 2-month report'),
+    ('6E-76RC-9CJU', 'BLST-D+CR', 'Added from 2-month report'),
+    ('6W-DUGZ-E9OF', 'BLST-K+WH', 'Added from 2-month report'),
+    ('29-4RVR-U7R0', 'BLST-SK+CR', 'Added from 2-month report'),
+    ('H1-61Y1-28A1', 'BLST-K+BK', 'Added from 2-month report'),
+    ('YJ-WNGC-SFNP', 'BLST-SK+GRY', 'Added from 2-month report'),
+    ('S9-W2LG-KEV5', 'BLST-SD+LA', 'Added from 2-month report'),
+    ('V8-KQQ7-KBA2', 'BLST-S+WH', 'Added from 2-month report'),
+    ('05-ZSSE-6B83', 'D15T-D', 'Added from 2-month report'),
+    ('ZP-3LJJ-92P1', 'D15T-S', 'Added from 2-month report'),
+    ('S4-JRM0-DO6X', 'U-6323', 'Added from 2-month report'),
+    ('F6-JCBU-GAMP', 'QLT-P4', 'Added from 2-month report'),
+    ('JN-WYDO-U2EV', 'FM-18X18X2-P8', 'Another SKU of an item already coded'),
+    ('CP-HSJC-9ESQ', 'FM-18X18X1-P2', 'Added from 2-month report'),
+    ('B7-NN16-QJO2', 'FM-18X18X1-P2', 'Added from 2-month report'),
+    ('KC-AZV7-AYKW', 'BOX-P1', 'Added from 2-month report'),
+    ('DT-KX6Y-P784', 'DRFT-GRY-P4', 'Added from 2-month report'),
+    ('F7-48WX-2S8Y', 'FM-24X24X4', 'Added from 2-month report'),
+    ('UU-63FO-YY78', 'FM-18X18X2', 'Added from 2-month report'),
+    ('LF-7QYL-SU4P', 'FM-22X20X2', 'Added from 2-month report'),
+    ('X5-QHXB-8S18', 'DOG-BR-PAW-XL', ''),
+    ('SA-YNHF-0XF3', 'DRFT-SL-P1', ''),
+    ('1J-IEP1-OHE3', 'GF-D', ''),
+    ('7K-TUF3-MKYR', 'GF-SD', ''),
+    ('E5-CL03-YEMD', 'DUCK-P2', ''),
+    ('inner-Foam M', 'DOGIN-FM-M', ''),
+    ('inner-fiber M', 'DOGIN-FIB-M', ''),
+    ('EA-3FVL-CTDQ', 'GF-K', ''),
+    ('XN-J6Y3-6PC8', 'GF-SK', ''),
+    ('0K-9VXO-1T1C', 'DRFT-TXBR-P1', ''),
+    ('ZR-ZPNS-BDSA', 'GF-S', ''),
+    ('COOL-S PILLOW P2', 'STR-P2', ''),
+    ('MC-Y3L9-I5M6', 'FLT-MB-K', ''),
+    ('1U-Q6IS-XW6A', 'DRFT-BK-P1', ''),
+    ('9Z-C902-ZUKD', 'FM-16X16X2', ''),
+    ('5B-WWQV-FR70', 'WOOL-P4', ''),
+    ('A2-1AMV-WPYM', 'FTD25-DE-SD', ''),
+    ('AX-YGXY-35AF', 'DOG-RD-PAW-L', ''),
+    ('5K-C7LC-R3VB', 'BLST-SD+BK', ''),
+    ('33-QS7F-Z5RN', 'VAL-FTD-WH-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('3I-YUY4-UHWU', 'VAL-FTD-WH-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('AW-1X94-57AK', 'DRFT-CV-GRY-P1', ''),
+    ('3K-OGWG-ANFK', 'CUSH-16-P4', ''),
+    ('WH-4Y6O-A14Q', 'FM-14X14X1', ''),
+    ('UE-X6W3-6AXS', 'CUSH-14-P2', ''),
+    ('68-3652-TUC3', 'BPC-GRY-S', ''),
+    ('WL-ACOB-GNYA', 'FLT-PK-D', ''),
+    ('XQ-267H-CPYO', 'FLT-MB-SK', ''),
+    ('5J-7ZHH-YN0G', 'FLT-FU-S', ''),
+    ('H9-WYY4-Q0M3', 'BLST-S+RD', ''),
+    ('JO-74FV-QDSH', 'VAL-FTD-PK-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('SX-SR73-IDMB', 'VAL-FTD-WH-K', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('NX-9TYX-OU5R', 'DRFT-NV-P1', ''),
+    ('LA-733P-G09A', 'WOOL-P2', ''),
+    ('V7-QZSD-GQRJ', 'BLST-D+BL', ''),
+    ('TB-EDMK-8O48', 'VAL-FTD-CR-K', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('PU-2ZN2-V85I', 'DRFT-TRD-P1', ''),
+    ('B4-MVVQ-GR8T', 'FLT-PCH-S', ''),
+    ('FR-LI4V-EQO7', 'FLT-WH-S', ''),
+    ('2P-DKDK-FAJJ', 'QPTR-P1', ''),
+    ('BAMB-3FT', 'LNB-S', ''),
+    ('7G-050G-ICB1', 'BLST-D+GRY', ''),
+    ('CJ-SHVE-NBO2', 'VAL-FTD-MB-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('LH-OYJT-HNJF', 'VAL-FTD-RD-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('OF-X01V-GQ5R', 'PC-PK', ''),
+    ('YN-Y8PP-DK2T', 'SEAT-BR-P4', ''),
+    ('GJ-UTL8-5VQ2', 'VPC-CR', ''),
+    ('BAMB-5FT', 'LNB-K', ''),
+    ('RS-3Y3R-8BR1', 'U-6323-BAM', ''),
+    ('D1-3Y4G-7HSV', 'PC-LA', ''),
+    ('RU-J0EV-OYUA', 'FLT-WH-D', ''),
+    ('YP-9ZJ4-9L9Q', 'PC-WH', ''),
+    ('QUILTED-HP2', 'QLT-P2', ''),
+    ('BLK-4.6FT', 'BLST-D+BK', ''),
+    ('LE-ALOZ-5P8S', 'QPTR-P2', ''),
+    ('54-AVIH-8GSH', 'DRFT-CR-P1', ''),
+    ('SW-WASW-GG17', 'DOG-BL-BONE-L', ''),
+    ('0L-058B-C4ZC', 'T200-FTD40-WH-SD', ''),
+    ('48-CKYV-Z7A9', 'DOG-BK-PAW-L', ''),
+    ('YR-7U64-M6SD', 'WOOL-P1', ''),
+    ('YD-XJ0B-0EHN', 'VAL-FTD-GRY-K', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('P5-4DI0-QXZ3', 'FTD40-RD-K', ''),
+    ('VD-VUUI-EKKP', 'FTD40-TL-K', ''),
+    ('98-AIAP-ET3X', 'VAL-FTD-NV-K', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('SL-9C6P-A09Q', 'DRFT-PK-P1', ''),
+    ('K9-WLWI-1NP8', 'VAL-MG-D', ''),
+    ('U9-ZG6W-TV69', 'B-FTD25-WH-K', ''),
+    ('1M-J9FD-DTKD', 'B-PC-WH', ''),
+    ('17-DQAA-25NL', 'CUSH-18-P6', ''),
+    ('BAMB-4FT', 'LNB-SD', ''),
+    ('14-9YT8-EY9K', 'VAL-FTD-SBL-SD', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('N9-ATRW-2KI8', 'DOG-FUR-GIRAFFE-L', ''),
+    ('N9-ATS2-2KI8', 'DOG-FUR-GRY-L', ''),
+    ('LP-2D61-QCZ5', 'VAL-FTD-WH-SD', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('GE-A9PS-HSDH', 'VAL-FTD-TL-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('4L-2T2E-HGPD', 'VAL-FTD-BK-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('18-1', 'FM-18X18X1-P2', ''),
+    ('63-UPEJ-FLRM', 'VAL-FTD-DE-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('ZB-YY60-2VJO', 'VAL-FTD-SBL-SD', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('BS-Y7Q2-IUVT', 'BLST-SD+CR', ''),
+    ('P6-WBZW-MSK8', 'FM-18X18X1', ''),
+    ('IL-4C0W-DRRO', 'FLT-CR-D', ''),
+    ('UW-FCSS-T81Q', 'PC-CR', ''),
+    ('FG-FUVE-IJZ0', 'FTD25-CR-D', ''),
+    ('E9-HEQQ-PS64', 'CUSH-20-P2', ''),
+    ('XD-JB3R-XU4V', 'VAL-FTD-BR-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('6T-RIB1-SZ31', 'VAL-FTD-FU-SK', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('LE-YI5Z-2XP9', 'BLST-SK+WH', ''),
+    ('5J-Z18D-I0T5', 'FTD40-RBL-D', ''),
+    ('WF-07I5-U516', 'VAL-FTD-CR-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('G4-NSYV-B6TQ', 'FM-24X24X2-P2', ''),
+    ('J4-DNPB-6Z64', 'DOG-FUR-GRY-XL', ''),
+    ('QUILTED-HP4', 'QLT-P4', ''),
+    ('VZ-81IX-YP3P', 'QPTR-P4', ''),
+    ('J7-99QE-TTUC', 'FM-24X24X3', ''),
+    ('YK-I958-UEN5', 'U-6050+SL', ''),
+    ('NU-82UF-GR5R', 'BLST-SK+MB', ''),
+    ('BAMB-4.6FT', 'LNB-D', ''),
+    ('65-9JRE-D1XR', 'FLT-RBL-S', ''),
+    ('BW-CWKJ-WE9J', 'VAL-FTD-PK-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('54-8LU6-CCXE', 'U-6050+PK', ''),
+    ('18-2', 'FM-18X18X2-P2', ''),
+    ('UE-MSCA-V8KH', 'CUSH-14-P2', ''),
+    ('IJ-4DSH-7N02', 'BLST-S+WH', ''),
+    ('3L-ARJI-VXBY', 'PC-WH', ''),
+    ('TX-PRRG-E2CU', 'CUSH-18-P4', ''),
+    ('WH-VCPJ-9UCC', 'VP+PK', ''),
+    ('H0-KTUS-A6CG', 'FLT-RBL-S', ''),
+    ('2J-1H66-5C5M', 'CUSH-12-P4', ''),
+    ('GF-4RFA-NR6M', 'CUSH-16-P2', ''),
+    ('WW-RAVO-DBLU', 'BLST-K+GRY', ''),
+    ('FU-NMYA-HT9R', 'FM-16X16X1-P2', ''),
+    ('TV-QBWX-YOHJ', 'BLST-K+LA', ''),
+    ('EZ-GHMP-BDU0', 'DOG-FUR-ZEBRA-L', ''),
+    ('VT-N2H3-7NS1', 'VP+WH', ''),
+    ('QUILTED-SP', 'QLT-P1', ''),
+    ('D4-MFME-K2B1', 'CUSH-14-P4', ''),
+    ('BOL-3FTWINE', 'BLST-S+WN', ''),
+    ('GM-0Y55-1UWY', 'CUSH-16-P2', ''),
+    ('S2-YCWB-SH1J', 'BLST-SK+GRY', ''),
+    ('HH-TJWO-BZJ4', 'CUSH-18-P2', ''),
+    ('GH-8F5Q-02T0', 'CUSH-12-P2', ''),
+    ('inner-Foam XL', 'DOGIN-FM-XL', ''),
+    ('49-CT0F-4EYW', 'VP+BK', ''),
+    ('AB-4DK4-V4JW', 'DOG-BL-HAPPY-L', ''),
+    ('E6-NX8P-S43C', 'VP-BAM', ''),
+    ('TI-W4I6-PPU1', 'FM-17X17X2-P2', ''),
+    ('XW-5L0U-3RFQ', 'VP+BL', ''),
+    ('C5-GQWJ-UDXO', 'DCS-ISB-RD-D', ''),
+    ('SE-MRM3-IQIL', 'VPC-CF', ''),
+    ('C3-DLBM-RH7W', 'U-6050+GRY', ''),
+    ('7Z-V9UB-5ANK', 'BLST-S+BK', ''),
+    ('1N-I3DE-4Y46', 'BLST-D+TL', ''),
+    ('5C-EQRB-U63R', 'PC-LA', ''),
+    ('I2-GE30-6SOC', 'FM-18X18X3-P2', ''),
+    ('AM-ZZ8Y-A3A4', 'CUSH-14-P4', ''),
+    ('09-10QF-DEN8', 'CUSH-18-P1', ''),
+    ('TD-XZNO-ADMA', 'BLST-K+BK', ''),
+    ('CQ-9XYS-4FQZ', 'CUSH-20-P4', ''),
+    ('QG-OAK7-ANNN', 'CUSH-16-P4', ''),
+    ('P4-CGHN-BN8S', 'VP+GRY', ''),
+    ('BH-NPON-W24G', 'FLT-BK-S', ''),
+    ('WT-A1Z6-44SL', 'FLT-PLM-SK', ''),
+    ('LV-35J6-NJW6', 'VAL-PLT-WH-S', ''),
+    ('Y0-54NS-LMUC', 'CUSH-18-P8', ''),
+    ('BOL-3FTWHITE', 'BLST-S+WH', ''),
+    ('I8-HR0R-J4C5', 'BLST-SK+MG', ''),
+    ('XM-CH6C-SIGB', 'VP+RD', ''),
+    ('7G-121K-K2D7', 'VPC-BK', ''),
+    ('QUILTED-HP6', 'QLT-P6', ''),
+    ('6Z-Y9EI-VKNK', 'BLST-D+WH', ''),
+    ('3V-OUAC-CYKL', 'MNK-PUP-S', ''),
+    ('4P-ULR1-QDBP', 'BLST-K+BL', ''),
+    ('SM-CPF7-1RE3', 'FM-17X17X1', ''),
+    ('D6-UWOK-V2VB', 'FTD40-GRY-D', ''),
+    ('DA-LUGU-QVLI', 'PC-GRY', ''),
+    ('MY-MRCX-SUF4', 'U-6050+AQ', ''),
+    ('BOL-4.6FTWHT', 'BLST-D+WH', ''),
+    ('6U-L941-JP6L', 'VP+CR', ''),
+    ('X0-2TH6-RT3L', 'BLST-SK+PK', ''),
+    ('O3-6UKM-UV1K', 'FM-18X18X2', ''),
+    ('3R-F733-M8I7', 'CUSH-18-P4', ''),
+    ('71-DFU1-3KWL', 'LNH-SD', ''),
+    ('IR-PYM7-5QMH', 'FLT-WN-SK', ''),
+    ('AO-R5CG-OOY1', 'BAM-P1', ''),
+    ('TU-5UYM-HYGC', 'FLT-CR-K', ''),
+    ('COOL-S PILLOW P4', 'STR-P4', ''),
+    ('OS-QAVR-IJQ8', 'FM-24X24X1-P2', ''),
+    ('C3-7H1J-4HM2', 'BLST-K+BL', ''),
+    ('S9-NNR1-322T', 'BLST-K+BL', ''),
+    ('EF-J3QU-9WT4', 'T200-FTD40-CR-K', ''),
+    ('D7-0IL3-5V6L', 'FTD25-WH-S', ''),
+    ('TG-547H-P39Y', 'FM-20X20X2-P2', ''),
+    ('SY-6I8R-418M', 'FLT-LM-D', ''),
+    ('JE-1ASU-Y92J', 'CUSH-18-P2', ''),
+    ('UF-1TEP-FOMH', 'FM-17X17X3', ''),
+    ('WY-9N9A-PYZJ', 'T200-FTD30-LC-D', ''),
+    ('8E-BOQ8-9RUJ', 'BLST-D+NV', ''),
+    ('NT-MUW6-HCTA', 'TOP-DF-S', ''),
+    ('ZI-YRXP-XE5H', 'BLST-S+CR', ''),
+    ('AJ-MNZB-QFAS', 'BLST-S+GRY', ''),
+    ('ZU-IMH9-6HB0', 'BLST-SD+MB', ''),
+    ('4U-35LF-VQ2G', 'VAL-FTD-MG-SD', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('K2-4EZH-BNZX', 'BLST-K+WH', ''),
+    ('PR-6IW3-375Q', 'DOG-GN-PAW-L', ''),
+    ('B8-I88T-QZUH', 'FM-22X22X2', ''),
+    ('AQ-2Y4B-NLCU', 'T200-FTD30-PK-D', ''),
+    ('JT-AZS6-BS1D', 'CUSH-18-P4', ''),
+    ('Y7-UJVI-N4I3', 'DOG-BL-PAW-L', ''),
+    ('1R-2J3A-BFVY', 'CUSH-18-P2', ''),
+    ('F3-5SC0-KLZD', 'FM-20X20X3-P2', ''),
+    ('8M-CWOL-G0HH', 'VAL-WH-D', ''),
+    ('4M-WB9Q-TJHO', 'FTD25-PK-D', ''),
+    ('G3-JW2W-UO16', 'T200-FLT-CR-K', ''),
+    ('2J-8UHX-ITRY', 'BLST-K+PLM', ''),
+    ('VU-QAI9-ILX1', 'BLST-D+RD', ''),
+    ('D4-DH9J-HPC4', 'CUSH-FM-30X50CM-P2', ''),
+    ('MB-JMOV-HJTH', 'FLT-TL-SK', ''),
+    ('X4-6A1O-6MYN', 'CUSH-FM-45X45CM-P2', ''),
+    ('PS-3OX3-KGR1', 'STR-P6', ''),
+    ('EM-KCTX-Y4K2', 'BLST-SD+WH', ''),
+    ('OL-AVZB-YNPI', 'BLST-K+PK', ''),
+    ('OY-X3SI-K4FX', 'FLT-PCH-D', ''),
+    ('03-50N0-4VGF', 'DCS-TL-S', ''),
+    ('AC-BSLK-P3SK', 'FM-18X18X4', ''),
+    ('3Y-1U6S-SF3R', 'FM-14X14X4', ''),
+    ('5W-ONU6-2O1B', 'BLST-D+MG', ''),
+    ('GS-D3LS-740B', 'FLT-WH-K', ''),
+    ('M7-7Q0X-IFFA', 'BLST-SK+PCH', ''),
+    ('7G-G0TM-233G', 'VAL-FTD-GRY-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('IH-I55L-PZS8', 'FTD40-WH-K', ''),
+    ('1D-CJ5A-YSKD', 'FM-20X20X1-P2', ''),
+    ('LG-4ETC-XCNR', 'DOG-BL-BONE-XL', ''),
+    ('33-WSK7-4GFL', 'B-SET-CR-D', ''),
+    ('1L-4O6G-68SP', 'BLST-FM-SK', ''),
+    ('GF-M70D-D6F1', 'U-6050+LC', ''),
+    ('WM-FOAL-IE67', 'FM-20X20X4-P2', ''),
+    ('16-ZJZN-OA4S', 'BLST-SK+PLM', ''),
+    ('7S-6167-UCPZ', 'DOG-BR-BONE-L', ''),
+    ('YM-15MN-KF29', 'DOG-BR-PAW-L', ''),
+]
+
+
+def seed_owner_skus():
+    """Upsert OWNER_SKU_SEED into owner_skus (owner=USMAN). Runs on startup.
+    Existing rows are updated (our_code / note) but never deleted, so manually
+    added SKUs survive. Also refreshes the collision flag against sku_aliases
+    (a shared Amazon SKU that is also one of Faraz's confirmed codes)."""
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        for amz, code, note in OWNER_SKU_SEED:
+            nk = normalize_sku_key(amz)
+            if not nk:
+                continue
+            # Collision: is this same Amazon SKU already a confirmed alias of Faraz's?
+            cur.execute('SELECT 1 FROM sku_aliases WHERE normalized_key = %s LIMIT 1', (nk,))
+            collides = cur.fetchone() is not None
+            cur.execute('''
+                INSERT INTO owner_skus (normalized_key, amazon_sku, our_code, owner, note, collides)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (normalized_key) DO UPDATE SET
+                    amazon_sku = EXCLUDED.amazon_sku,
+                    our_code = EXCLUDED.our_code,
+                    owner = EXCLUDED.owner,
+                    note = EXCLUDED.note,
+                    collides = EXCLUDED.collides
+            ''', (nk, amz, code, OWNER_USMAN, note, collides))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f"Owner SKU seed error: {e}")
+
+
+def resolve_sku_owner(raw_sku):
+    """Resolve a raw SKU to (display_sku, owner, was_mapped).
+
+    If the raw SKU matches one of Usman's Amazon SKUs (owner_skus), returns his
+    OUR code and owner=USMAN — and does NOT touch Faraz's alias/unmapped tables.
+    Otherwise defers to get_canonical_sku() and owner=ME (Faraz), preserving the
+    existing behaviour exactly. Matching tries the exact key, the legacy
+    (dot-stripped) key, and the same 0<->O / 5<->S fuzzy candidates used for
+    Faraz's aliases, so OCR'd tabs (Easy Ship) still match his codes."""
+    if not raw_sku or raw_sku in ('NOT FOUND', 'ERROR'):
+        return raw_sku, OWNER_ME, False
+    key = normalize_sku_key(raw_sku)
+    if not key:
+        return raw_sku, OWNER_ME, False
+    try:
+        conn = get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        # exact + legacy key
+        keys = [key]
+        lkey = legacy_sku_key(raw_sku)
+        if lkey and lkey != key:
+            keys.append(lkey)
+        placeholders = ','.join(['%s'] * len(keys))
+        cur.execute(f'SELECT our_code, owner FROM owner_skus WHERE normalized_key IN ({placeholders}) LIMIT 1', keys)
+        row = cur.fetchone()
+        if not row:
+            # fuzzy 0<->O / 5<->S, exactly one distinct owner match
+            cands = _ocr_fuzzy_candidates(key)
+            if cands:
+                ph = ','.join(['%s'] * len(cands))
+                cur.execute(f'SELECT DISTINCT our_code, owner FROM owner_skus WHERE normalized_key IN ({ph})', cands)
+                frows = cur.fetchall()
+                if len(frows) == 1:
+                    row = frows[0]
+        cur.close()
+        conn.close()
+        if row:
+            return row['our_code'], row['owner'], True
+    except Exception as e:
+        print(f"Owner SKU lookup error: {e}")
+    # Not Usman's — Faraz's normal path, unchanged.
+    canonical, was_mapped = get_canonical_sku(raw_sku)
+    return canonical, OWNER_ME, was_mapped
+
+
+_SKU_SENTINELS = ('NOT FOUND', 'ERROR', '(no SKU)', '(no SKU read)', '(no SKU on label)')
+
+def force_items_owner(items, force_owner):
+    """In an owner-scoped session (Usman logged in), tag every line with that
+    owner. A line whose SKU is NOT in that owner's list is flagged
+    (unknown_for_owner) so the operator checks it — its read code is left as-is,
+    never mis-stamped. Returns True if any line was unknown for that owner."""
+    if not force_owner:
+        return False
+    had_unknown = False
+    for it in items:
+        sku = it.get('sku', '')
+        if sku in _SKU_SENTINELS:
+            it['owner'] = force_owner
+            continue
+        if it.get('owner') != force_owner:
+            it['unknown_for_owner'] = True
+            had_unknown = True
+        it['owner'] = force_owner
+    return had_unknown
+
 
 def get_unmapped_skus():
     """Get all unmapped SKUs seen (excluding dismissed) for admin page."""
@@ -816,8 +1446,8 @@ def extract_items_from_pdf(pdf_path):
                 else:
                     qty = '1'
 
-        canonical_sku, was_mapped = get_canonical_sku(sku)
-        item = {'sku': canonical_sku, 'qty': qty}
+        canonical_sku, owner, was_mapped = resolve_sku_owner(sku)
+        item = {'sku': canonical_sku, 'qty': qty, 'owner': owner}
         if was_mapped:
             item['raw_sku'] = sku
         items.append(item)
@@ -988,23 +1618,29 @@ def create_royal_mail_overlay(items, order_id, page_num, total_pages, batch_id, 
 
 def build_pick_list(extracted):
     """Aggregate total quantity per SKU across the whole batch, so a picker
-    can grab everything needed from stock before packing individual orders."""
+    can grab everything needed from stock before packing individual orders.
+
+    Aggregated by (SKU, owner) so Usman's lines are kept distinct for separate
+    counting/billing even when they share an our-code with Faraz's. For the
+    printed pick-list page the rows are merged back by SKU for the picker (see
+    create_pick_list_page), so the picking sheet is unchanged."""
     totals = {}
     for entry in extracted:
         for item in entry.get('items', []):
             sku = item.get('sku', '')
             if not sku or sku in ('NOT FOUND', 'ERROR'):
                 continue
+            owner = item.get('owner', OWNER_ME) or OWNER_ME
             try:
                 qty = int(item.get('qty', 0))
             except (ValueError, TypeError):
                 qty = 1  # non-numeric qty (e.g. '?') still counts as 1 unit
-            totals[sku] = totals.get(sku, 0) + qty
+            totals[(sku, owner)] = totals.get((sku, owner), 0) + qty
     pick_list = []
-    for sku, qty in sorted(totals.items(), key=lambda kv: kv[0].upper()):
+    for (sku, owner), qty in sorted(totals.items(), key=lambda kv: (kv[0][0].upper(), kv[0][1])):
         p_match = re.search(r'P(\d+)$', sku)
         total = int(p_match.group(1)) * qty if p_match else None
-        pick_list.append({'sku': sku, 'qty': qty, 'total': total})
+        pick_list.append({'sku': sku, 'qty': qty, 'total': total, 'owner': owner})
     return pick_list
 
 
@@ -1014,6 +1650,22 @@ def create_pick_list_page(pick_list, batch_id, total_orders, page_w=288, page_h=
     Automatically splits into side-by-side columns so the batch fits on one
     page where possible, only spilling to another page if it's too big even
     for that."""
+    # Merge any owner-split rows back by SKU so the picker sees one line per SKU.
+    if any('owner' in p for p in pick_list):
+        merged = {}
+        order = []
+        for p in pick_list:
+            if p['sku'] not in merged:
+                merged[p['sku']] = 0
+                order.append(p['sku'])
+            merged[p['sku']] += p['qty']
+        new_list = []
+        for sku in sorted(order, key=lambda s: s.upper()):
+            q = merged[sku]
+            pm = re.search(r'P(\d+)$', sku)
+            new_list.append({'sku': sku, 'qty': q,
+                             'total': int(pm.group(1)) * q if pm else None})
+        pick_list = new_list
     margin = 10
     left = margin
     right = page_w - margin
@@ -1122,6 +1774,7 @@ def run_job(job_id, pdf_files, tmpdir):
 
     batch_id = get_next_batch_id()
     total = len(pdf_files)
+    force_owner = job_force_owner.get(job_id)
     update(0, 'Batch ' + batch_id + ' — reading ' + str(total) + ' order(s)...')
 
     extracted = []
@@ -1134,6 +1787,9 @@ def run_job(job_id, pdf_files, tmpdir):
                 items = [{'sku': 'NOT FOUND', 'qty': '?'}]
 
             needs_check = not qty_confident
+            # Usman-session upload: force every line to his account.
+            if force_owner and force_items_owner(items, force_owner):
+                needs_check = True
 
             extracted.append({
                 'path': pdf_path, 'file': fname,
@@ -1207,11 +1863,14 @@ def run_job(job_id, pdf_files, tmpdir):
                 print(f"Amazon stamp failed p{page_num} ({entry['file']}): {se}")
 
             sku_cut = stamp_meta.get('overflow', False)
+            unknown_owner = any(it.get('unknown_for_owner') for it in entry['items'])
             warn_reason = []
             if not entry['qty_confident']:
                 warn_reason.append('qty unconfirmed')
             if sku_cut:
                 warn_reason.append('SKU too long to fit — check full SKU')
+            if unknown_owner:
+                warn_reason.append('SKU not in Usman\'s list — check')
             if stamp_err:
                 warn_reason.append('stamp skipped (' + stamp_err + ')')
 
@@ -1220,7 +1879,7 @@ def run_job(job_id, pdf_files, tmpdir):
                 'items': entry['items'], 'order_id': entry['order_id'],
                 'page': page_num, 'batch': batch_id,
                 'carrier': 'Royal Mail' if entry['rm_label'] else 'Evri',
-                'needs_check': warn or bool(stamp_err) or sku_cut,
+                'needs_check': warn or bool(stamp_err) or sku_cut or unknown_owner,
                 'warn_reason': ' | '.join(warn_reason) if warn_reason else None
             })
         except Exception as e:
@@ -1653,6 +2312,7 @@ def process_easyship(job_id, pdf_files, tmpdir):
 
     update(0, 'Reading Easy Ship labels...')
     run_label = datetime.now(ZoneInfo('Europe/London')).strftime('%H%M')
+    force_owner = job_force_owner.get(job_id)
 
     page_entries = []
     for path in pdf_files:
@@ -1694,11 +2354,13 @@ def process_easyship(job_id, pdf_files, tmpdir):
                           f"of {Path(path).name} — raw OCR was: '{raw_line}'")
                 items = []
                 for raw_sku, qty in raw_items:
-                    canonical_sku, was_mapped = get_canonical_sku(raw_sku)
-                    it = {'sku': canonical_sku, 'qty': qty}
+                    canonical_sku, owner, was_mapped = resolve_sku_owner(raw_sku)
+                    it = {'sku': canonical_sku, 'qty': qty, 'owner': owner}
                     if was_mapped:
                         it['raw_sku'] = raw_sku
                     items.append(it)
+                if force_owner:
+                    force_items_owner(items, force_owner)
                 page_entries.append({
                     'path': path, 'index': pidx, 'items': items,
                     'sort_key': items[0]['sku'].upper() if items else 'ZZZZ'
@@ -1793,9 +2455,12 @@ def process_easyship(job_id, pdf_files, tmpdir):
 
             has_sku = bool(ent['items'])
             sku_cut = stamp_meta.get('overflow', False)
+            unknown_owner = any(it.get('unknown_for_owner') for it in ent.get('items', []))
             warn = None if has_sku else 'could not read SKU/Qty line'
             if sku_cut:
                 warn = (warn + '; ' if warn else '') + 'SKU list too long to fit — check all items'
+            if unknown_owner:
+                warn = (warn + '; ' if warn else '') + 'SKU not in Usman\'s list — check'
             if stamp_err:
                 warn = (warn + '; ' if warn else '') + 'stamp skipped (' + stamp_err + ')'
             results.append({
@@ -1803,7 +2468,7 @@ def process_easyship(job_id, pdf_files, tmpdir):
                 'items': ent['items'] or [{'sku': '(no SKU read)', 'qty': '?'}],
                 'order_id': '', 'page': i + 1, 'batch': run_label,
                 'carrier': 'Evri · Easy Ship',
-                'needs_check': (not has_sku) or bool(stamp_err) or sku_cut,
+                'needs_check': (not has_sku) or bool(stamp_err) or sku_cut or unknown_owner,
                 'warn_reason': warn,
                 'is_curtain': is_curtain
             })
@@ -1906,8 +2571,8 @@ def process_thirdparty(job_id, pdf_files, tmpdir):
                         raw_items = []
                     items = []
                     for raw_sku, qty in raw_items:
-                        canonical_sku, was_mapped = get_canonical_sku(raw_sku)
-                        it = {'sku': canonical_sku, 'qty': qty}
+                        canonical_sku, owner, was_mapped = resolve_sku_owner(raw_sku)
+                        it = {'sku': canonical_sku, 'qty': qty, 'owner': owner}
                         if was_mapped:
                             it['raw_sku'] = raw_sku
                         items.append(it)
@@ -2142,6 +2807,53 @@ def extract_evr_reference_from_label(label_text):
     if m:
         return m.group(1)
     return None
+
+def extract_evri_service(label_text):
+    """Evri Direct labels print 'NDAY' in large text for a next-day parcel;
+    a standard parcel shows no such mark. Returns 'Next Day' or 'Standard'."""
+    if label_text and re.search(r'\bNDAY\b', label_text, re.IGNORECASE):
+        return 'Next Day'
+    return 'Standard'
+
+def label_owner_from_items(items):
+    """Decide whose parcel an Evri Direct label is, from its slip's items.
+    Returns ('USMAN'|'ME'|'MIXED'). Usman's orders come from his own Amazon
+    account so a label is normally wholly his or wholly Faraz's; MIXED is
+    flagged for a manual check rather than guessed."""
+    owners = {it.get('owner', OWNER_ME) for it in items
+              if it.get('sku') and it['sku'] not in ('NOT FOUND', 'ERROR', '(no SKU)')}
+    if OWNER_USMAN in owners and OWNER_ME in owners:
+        return 'MIXED'
+    if owners == {OWNER_USMAN}:
+        return OWNER_USMAN
+    return OWNER_ME
+
+def save_usman_evri_labels(records, job_id, batch_id):
+    """Persist Usman's Evri Direct labels for billing (order #, tracking #,
+    service, codes, qty). Deduplicated on (order_id, tracking_number) so a
+    re-upload of the same file never double-counts. Never auto-deleted."""
+    if not records:
+        return
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        for r in records:
+            cur.execute('''
+                INSERT INTO usman_evri_labels
+                    (job_id, batch_id, order_id, tracking_number, service, our_codes, qty, mixed)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (order_id, tracking_number) DO UPDATE SET
+                    service = EXCLUDED.service, our_codes = EXCLUDED.our_codes,
+                    qty = EXCLUDED.qty, mixed = EXCLUDED.mixed,
+                    job_id = EXCLUDED.job_id, batch_id = EXCLUDED.batch_id
+            ''', (job_id, batch_id, r.get('order_id'), r.get('tracking_number'),
+                  r.get('service', 'Standard'), r.get('our_codes', ''),
+                  r.get('qty', 0), r.get('mixed', False)))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f"Save Usman Evri labels error: {e}")
 
 def resolve_carrier(tracking_number):
     """Determine carrier from tracking number pattern.
@@ -2616,11 +3328,12 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
                     items = []
                     for raw_sku, qty in raw_items:
                         if raw_sku:
-                            canonical_sku, was_mapped = get_canonical_sku(raw_sku)
+                            canonical_sku, owner, was_mapped = resolve_sku_owner(raw_sku)
                         else:
                             canonical_sku = ''
+                            owner = OWNER_ME
                             was_mapped = False
-                        it = {'sku': canonical_sku or '(no SKU)', 'qty': qty}
+                        it = {'sku': canonical_sku or '(no SKU)', 'qty': qty, 'owner': owner}
                         if was_mapped:
                             it['raw_sku'] = raw_sku
                         items.append(it)
@@ -2648,9 +3361,10 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
                             'reason': 'Could not read postcode'
                         }
 
-                    # Extract order ID and tracking number from label text layer
+                    # Extract order ID, tracking number and service from label text
                     order_id = extract_order_id_from_label(label_text)
                     tracking_number = extract_tracking_from_label(label_text)
+                    service = extract_evri_service(label_text)
 
                     page_entries.append({
                         'path': path, 'index': pidx, 'items': items,
@@ -2658,6 +3372,8 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
                         'sort_key': items[0]['sku'].upper() if items else 'ZZZZ',
                         'order_id': order_id,
                         'tracking_number': tracking_number,
+                        'service': service,
+                        'label_owner': label_owner_from_items(items),
                     })
         except Exception as e:
             page_entries.append({'path': path, 'index': 0, 'items': [], 'error': str(e),
@@ -2801,6 +3517,32 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
         save_label_file(job_id, 'evri_direct', run_label, download_name, f.read())
     save_pick_list_entries(job_id, 'evri_direct', run_label, pick_list)
 
+    # Usman billing log: one row per Evri Direct label that is his (or mixed),
+    # with order #, tracking #, service and codes. Faraz charges him off this.
+    usman_label_records = []
+    for e in page_entries:
+        if e.get('error'):
+            continue
+        lo = e.get('label_owner', OWNER_ME)
+        if lo not in (OWNER_USMAN, 'MIXED'):
+            continue
+        its = [it for it in e.get('items', [])
+               if it.get('sku') and it['sku'] not in ('NOT FOUND', 'ERROR', '(no SKU)')]
+        codes = ', '.join(it['sku'] for it in its)
+        try:
+            qty = sum(int(it.get('qty', 1)) for it in its)
+        except (ValueError, TypeError):
+            qty = len(its)
+        usman_label_records.append({
+            'order_id': e.get('order_id'),
+            'tracking_number': e.get('tracking_number'),
+            'service': e.get('service', 'Standard'),
+            'our_codes': codes,
+            'qty': qty,
+            'mixed': (lo == 'MIXED'),
+        })
+    save_usman_evri_labels(usman_label_records, job_id, run_label)
+
     # Save curtain labels as a separate downloadable PDF if any exist
     curtains_job_id = None
     curtain_count = len(curtain_entries)
@@ -2939,6 +3681,7 @@ def run_with_dedup(target, job_id, pdf_files, tmpdir, repeat_note):
                 if job is not None:
                     job['message'] = repeat_note + ' — ' + job.get('message', '')
         batch_fingerprints.pop(job_id, None)
+        job_force_owner.pop(job_id, None)
 
 
 @app.route('/upload', methods=['POST'])
@@ -2951,6 +3694,12 @@ def upload():
     pdf_files = []
 
     mode = request.form.get('mode', 'amazon')
+
+    # Usman's own login: force everything he uploads to his account, and limit
+    # him to the two tabs he's allowed (Amazon + Easy Ship).
+    is_usman = bool(session.get('usman_logged_in'))
+    if is_usman and mode not in ('amazon', 'easyship'):
+        mode = 'amazon'
 
     uploaded = request.files.getlist('files') or request.files.getlist('file')
     if not uploaded:
@@ -2980,6 +3729,8 @@ def upload():
     # previous one (handled in save_pick_list_entries) so totals don't inflate.
     batch_fp = compute_batch_fingerprint(pdf_files)
     batch_fingerprints[job_id] = batch_fp
+    if is_usman:
+        job_force_owner[job_id] = OWNER_USMAN
     repeat_note = None
     if batch_fingerprint_seen(batch_fp, tab):
         repeat_note = '♻ Same file run before — totals updated in place, not added'
@@ -3057,6 +3808,261 @@ def download_tracking(job_id, channel):
         mime = 'text/csv'
     return send_file(io.BytesIO(bytes(file_data)), as_attachment=True,
                      download_name=filename, mimetype=mime)
+
+
+def _usman_range(from_d, to_d):
+    """Parse ?from / ?to (YYYY-MM-DD) into [start, end) in Europe/London.
+    Default (neither given) = last 30 days ending today. `to` is inclusive."""
+    tz = ZoneInfo('Europe/London')
+    now = datetime.now(tz)
+    def parse(d):
+        try:
+            return datetime.strptime(d, '%Y-%m-%d').replace(tzinfo=tz)
+        except Exception:
+            return None
+    start = parse(from_d)
+    end = parse(to_d)
+    if end:
+        end = end + timedelta(days=1)   # make `to` inclusive
+    if not start and not end:
+        end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        start = end - timedelta(days=30)
+    elif start and not end:
+        end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    elif end and not start:
+        start = end - timedelta(days=3650)
+    return start, end
+
+
+def _usman_fetch(start, end):
+    """Return (sku_rows, label_rows) for USMAN within [start, end)."""
+    conn = get_db()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute('''
+        SELECT sku, SUM(qty) AS total_qty, COUNT(DISTINCT job_id) AS batches
+        FROM pick_list_entries
+        WHERE owner = 'USMAN' AND created_at >= %s AND created_at < %s
+        GROUP BY sku ORDER BY total_qty DESC, sku
+    ''', [start, end])
+    sku_rows = cur.fetchall()
+    cur.execute('''
+        SELECT order_id, tracking_number, service, our_codes, qty, mixed, batch_id, created_at
+        FROM usman_evri_labels
+        WHERE created_at >= %s AND created_at < %s
+        ORDER BY created_at DESC
+    ''', [start, end])
+    label_rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return sku_rows, label_rows
+
+
+@app.route('/usman-records/export')
+def usman_records_export():
+    """CSV export for billing. ?type=labels (Evri Direct label log) or
+    ?type=skus (SKU totals), with ?from / ?to date range."""
+    typ = request.args.get('type', 'labels')
+    from_d = request.args.get('from', '')
+    to_d = request.args.get('to', '')
+    start, end = _usman_range(from_d, to_d)
+    try:
+        sku_rows, label_rows = _usman_fetch(start, end)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    tz = ZoneInfo('Europe/London')
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    tag = (from_d or start.strftime('%Y-%m-%d')) + '_to_' + (to_d or (end - timedelta(days=1)).strftime('%Y-%m-%d'))
+    if typ == 'skus':
+        w.writerow(['SKU', 'Total qty', 'Batches'])
+        for r in sku_rows:
+            w.writerow([r['sku'], r['total_qty'], r['batches']])
+        fname = 'usman_sku_totals_' + tag + '.csv'
+    else:
+        w.writerow(['Date', 'Order number', 'Tracking number', 'Service', 'Our codes', 'Qty', 'Mixed', 'Batch'])
+        for r in label_rows:
+            dt = r['created_at']
+            if dt is not None:
+                dt = dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=ZoneInfo('UTC')).astimezone(tz)
+            w.writerow([dt.strftime('%Y-%m-%d %H:%M') if dt else '',
+                        r['order_id'] or '', r['tracking_number'] or '', r['service'] or '',
+                        r['our_codes'] or '', r['qty'], 'YES' if r['mixed'] else '',
+                        r['batch_id'] or ''])
+        fname = 'usman_evri_labels_' + tag + '.csv'
+    data = buf.getvalue().encode('utf-8-sig')
+    return send_file(io.BytesIO(data), as_attachment=True,
+                     download_name=fname, mimetype='text/csv')
+
+
+@app.route('/usman-records')
+def usman_records():
+    """Usman's separate record for billing: his SKU totals and his Evri Direct
+    label log (order #, tracking #, service), filterable by date range, with CSV
+    export. Kept apart from Faraz's own pick-list totals; never auto-deleted."""
+    from_d = request.args.get('from', '')
+    to_d = request.args.get('to', '')
+    start, end = _usman_range(from_d, to_d)
+    try:
+        sku_rows, label_rows = _usman_fetch(start, end)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+    def esc(s):
+        return html_module.escape(str(s if s is not None else ''))
+    tz = ZoneInfo('Europe/London')
+
+    total_labels = len(label_rows)
+    nextday = sum(1 for r in label_rows if (r['service'] or '') == 'Next Day')
+    standard = total_labels - nextday
+    mixed_ct = sum(1 for r in label_rows if r['mixed'])
+    total_items = sum(int(r['qty'] or 0) for r in label_rows)
+    sku_units = sum(int(r['total_qty'] or 0) for r in sku_rows)
+
+    rng_start = from_d or start.strftime('%Y-%m-%d')
+    rng_end = to_d or (end - timedelta(days=1)).strftime('%Y-%m-%d')
+    qs = f'from={esc(rng_start)}&to={esc(rng_end)}'
+
+    label_html = []
+    for r in label_rows:
+        dt = r['created_at']
+        if dt is not None:
+            dt = dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=ZoneInfo('UTC')).astimezone(tz)
+        badge = ('<span class="nd">Next Day</span>' if (r['service'] or '') == 'Next Day'
+                 else '<span class="std">Standard</span>')
+        mix = ' <span class="mix">MIXED — check</span>' if r['mixed'] else ''
+        label_html.append(
+            '<tr>'
+            f'<td>{esc(dt.strftime("%d %b %Y %H:%M")) if dt else ""}</td>'
+            f'<td class="mono">{esc(r["order_id"])}</td>'
+            f'<td class="mono">{esc(r["tracking_number"])}</td>'
+            f'<td>{badge}{mix}</td>'
+            f'<td class="mono">{esc(r["our_codes"])}</td>'
+            f'<td>{esc(r["qty"])}</td>'
+            '</tr>')
+    if not label_rows:
+        label_html.append('<tr><td colspan="6" class="empty">No Evri Direct labels for Usman in this range.</td></tr>')
+
+    sku_html = []
+    for r in sku_rows:
+        sku_html.append(f'<tr><td class="mono">{esc(r["sku"])}</td><td>{r["total_qty"]}</td><td>{r["batches"]}</td></tr>')
+    if not sku_rows:
+        sku_html.append('<tr><td colspan="3" class="empty">No items recorded for Usman in this range.</td></tr>')
+
+    return f'''<!DOCTYPE html>
+<html><head><title>Usman — Records</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body {{ font-family: sans-serif; background: #f5f4f0; margin: 0; padding: 1.5rem; }}
+  h1 {{ font-size: 1.4rem; margin: 0 0 0.25rem; }}
+  h2 {{ font-size: 1.05rem; margin: 1.6rem 0 0.4rem; border-bottom: 2px solid #333; padding-bottom: 2px; }}
+  .sub {{ color: #666; font-size: 13px; margin-bottom: 1rem; }}
+  form.range {{ margin: 0 0 1rem; font-size: 13px; }}
+  form.range input[type=date] {{ padding: 4px 6px; }}
+  form.range button {{ padding: 5px 12px; background:#1a7f37; color:#fff; border:none; border-radius:5px; cursor:pointer; }}
+  .cards {{ display:flex; flex-wrap:wrap; gap:10px; margin-bottom:0.5rem; }}
+  .card {{ background:#fff; border:1px solid #e5e3de; border-radius:7px; padding:10px 14px; min-width:110px; }}
+  .card .n {{ font-size:1.5rem; font-weight:700; }}
+  .card .l {{ font-size:12px; color:#666; }}
+  table {{ border-collapse: collapse; width: 100%; max-width: 900px; background: #fff; margin-bottom: 0.5rem; }}
+  th, td {{ text-align: left; padding: 7px 10px; border-bottom: 1px solid #e5e3de; font-size: 13px; }}
+  th {{ background: #efece5; }}
+  td.mono {{ font-family: monospace; font-size: 12px; }}
+  .nd {{ background:#1d4ed8; color:#fff; padding:2px 7px; border-radius:4px; font-size:11px; }}
+  .std {{ background:#e5e7eb; color:#333; padding:2px 7px; border-radius:4px; font-size:11px; }}
+  .mix {{ background:#b91c1c; color:#fff; padding:2px 7px; border-radius:4px; font-size:11px; }}
+  a.dl {{ background:#1a7f37; color:#fff; padding:5px 12px; border-radius:5px; text-decoration:none; font-size:12px; }}
+  a.dl:hover {{ background:#15682d; }}
+  .empty {{ color:#777; text-align:center; }}
+  a.home {{ color:#2563eb; text-decoration:none; font-size:13px; }}
+</style></head>
+<body>
+  <a class="home" href="/">&larr; Back</a>
+  <h1>Usman — Records</h1>
+  <div class="sub">For billing. Range: {esc(rng_start)} to {esc(rng_end)} · kept permanently</div>
+  <form class="range" method="get" action="/usman-records">
+    From <input type="date" name="from" value="{esc(rng_start)}">
+    To <input type="date" name="to" value="{esc(rng_end)}">
+    <button type="submit">Apply</button>
+  </form>
+  <div class="cards">
+    <div class="card"><div class="n">{total_labels}</div><div class="l">Evri Direct labels</div></div>
+    <div class="card"><div class="n">{nextday}</div><div class="l">Next Day</div></div>
+    <div class="card"><div class="n">{standard}</div><div class="l">Standard</div></div>
+    <div class="card"><div class="n">{total_items}</div><div class="l">Items (labels)</div></div>
+    <div class="card"><div class="n">{sku_units}</div><div class="l">Units (all tabs)</div></div>
+    {('<div class="card"><div class="n" style="color:#b91c1c">' + str(mixed_ct) + '</div><div class="l">Mixed — check</div></div>') if mixed_ct else ''}
+  </div>
+  <h2>Evri Direct labels (postage billing)
+    &nbsp;<a class="dl" href="/usman-records/export?type=labels&amp;{qs}">Export CSV</a></h2>
+  <table>
+    <tr><th>Date</th><th>Order number</th><th>Tracking number</th><th>Service</th><th>Our codes</th><th>Qty</th></tr>
+    {''.join(label_html)}
+  </table>
+  <h2>SKU totals (all tabs)
+    &nbsp;<a class="dl" href="/usman-records/export?type=skus&amp;{qs}">Export CSV</a></h2>
+  <table>
+    <tr><th>SKU</th><th>Total qty</th><th>Batches</th></tr>
+    {''.join(sku_html)}
+  </table>
+</body></html>'''
+
+
+@app.route('/admin/owner-skus')
+@admin_required
+def admin_owner_skus():
+    """View Usman's Amazon-SKU → our-code map, and any collisions (an Amazon SKU
+    that is also one of Faraz's confirmed aliases — should be none)."""
+    try:
+        conn = get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT amazon_sku, our_code, owner, note, collides FROM owner_skus ORDER BY our_code, amazon_sku")
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+    def esc(s):
+        return html_module.escape(str(s if s is not None else ''))
+    collisions = [r for r in rows if r['collides']]
+    notes = [r for r in rows if r['note']]
+    body = []
+    if collisions:
+        body.append('<div class="warn"><b>⚠ ' + str(len(collisions)) +
+                    ' collision(s):</b> these Amazon SKUs are also confirmed as your own. '
+                    'Owner routing uses the Amazon SKU, so review these before relying on them.</div>')
+    rows_html = ''.join(
+        '<tr' + (' class="col"' if r['collides'] else '') + '>'
+        f'<td class="mono">{esc(r["amazon_sku"])}</td>'
+        f'<td class="mono">{esc(r["our_code"])}</td>'
+        f'<td>{esc(r["owner"])}</td>'
+        f'<td>{("⚠ " + esc(r["note"])) if r["note"] else ""}</td>'
+        '</tr>' for r in rows)
+    return f'''<!DOCTYPE html>
+<html><head><title>Owner SKUs</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body {{ font-family: sans-serif; background:#f5f4f0; margin:0; padding:1.5rem; }}
+  h1 {{ font-size:1.4rem; margin:0 0 0.25rem; }}
+  .sub {{ color:#666; font-size:13px; margin-bottom:1rem; }}
+  .warn {{ background:#fef3c7; border:1px solid #f59e0b; padding:8px 12px; border-radius:5px; margin-bottom:1rem; font-size:13px; }}
+  table {{ border-collapse:collapse; width:100%; max-width:760px; background:#fff; }}
+  th, td {{ text-align:left; padding:7px 10px; border-bottom:1px solid #e5e3de; font-size:13px; }}
+  th {{ background:#efece5; }}
+  td.mono {{ font-family:monospace; font-size:12px; }}
+  tr.col {{ background:#fff1f1; }}
+  a.home {{ color:#2563eb; text-decoration:none; font-size:13px; }}
+</style></head>
+<body>
+  <a class="home" href="/">&larr; Back</a>
+  <h1>Owner SKUs (Usman)</h1>
+  <div class="sub">{len(rows)} mapping(s) · {len(collisions)} collision(s) · {len(notes)} with a note</div>
+  {''.join(body)}
+  <table>
+    <tr><th>Amazon SKU</th><th>Our code</th><th>Owner</th><th>Note</th></tr>
+    {rows_html}
+  </table>
+</body></html>'''
 
 
 @app.route('/tracking-archive')
@@ -3812,6 +4818,230 @@ def admin_logout():
     session.pop('admin_logged_in', None)
     return redirect('/admin/login')
 
+
+# ── USMAN LOGIN (separate, restricted label-printing area) ───────────────────
+def usman_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not session.get('usman_logged_in'):
+            return redirect('/usman/login')
+        return f(*args, **kwargs)
+    return decorated
+
+
+@app.route('/usman/login', methods=['GET', 'POST'])
+def usman_login():
+    error = ''
+    if request.method == 'POST':
+        if request.form.get('password') == USMAN_PASSWORD:
+            session['usman_logged_in'] = True
+            return redirect('/usman')
+        error = 'Wrong password'
+    return '''
+    <!DOCTYPE html>
+    <html><head><title>Login</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+      body { font-family: sans-serif; background: #f5f4f0; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+      .box { background: white; padding: 2rem; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); width: 320px; }
+      h2 { margin-bottom: 1.5rem; font-size: 1.2rem; }
+      input { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 6px; margin-bottom: 1rem; box-sizing: border-box; font-size: 14px; }
+      button { width: 100%; padding: 10px; background: #1a1916; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; }
+      .err { color: red; font-size: 13px; margin-bottom: 1rem; }
+    </style></head>
+    <body><div class="box">
+      <h2>🔐 Label Printing — Login</h2>
+      ''' + (f'<div class="err">{error}</div>' if error else '') + '''
+      <form method="POST">
+        <input type="password" name="password" placeholder="Password" autofocus>
+        <button type="submit">Login</button>
+      </form>
+    </div></body></html>
+    '''
+
+
+@app.route('/usman/logout')
+def usman_logout():
+    session.pop('usman_logged_in', None)
+    return redirect('/usman/login')
+
+
+# ── FARAZ MAIN-PAGE LOGIN + ACCESS GATE ──────────────────────────────────────
+# The main app (everything except Usman's own /usman area and the /admin area) is
+# gated behind Faraz's login. Usman's page still needs the shared processing
+# endpoints (/upload, /status/, /download/), so those accept EITHER login.
+@app.route('/login', methods=['GET', 'POST'])
+def main_login():
+    error = ''
+    if request.method == 'POST':
+        if request.form.get('password') == MAIN_PASSWORD:
+            session['main_logged_in'] = True
+            return redirect('/')
+        error = 'Wrong password'
+    return '''
+    <!DOCTYPE html>
+    <html><head><title>Login</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+      body { font-family: sans-serif; background: #f5f4f0; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+      .box { background: white; padding: 2rem; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); width: 320px; }
+      h2 { margin-bottom: 1.5rem; font-size: 1.2rem; }
+      input { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 6px; margin-bottom: 1rem; box-sizing: border-box; font-size: 14px; }
+      button { width: 100%; padding: 10px; background: #1a1916; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; }
+      .err { color: red; font-size: 13px; margin-bottom: 1rem; }
+    </style></head>
+    <body><div class="box">
+      <h2>🔐 Label Merger — Login</h2>
+      ''' + (f'<div class="err">{error}</div>' if error else '') + '''
+      <form method="POST">
+        <input type="password" name="password" placeholder="Password" autofocus>
+        <button type="submit">Login</button>
+      </form>
+    </div></body></html>
+    '''
+
+
+@app.route('/logout')
+def main_logout():
+    session.pop('main_logged_in', None)
+    return redirect('/login')
+
+
+@app.before_request
+def _access_gate():
+    """Central access control so every current and future route is covered:
+      • /login, /usman/login, /admin/login and static assets are public
+      • /usman* and /admin* are handled by their own decorators
+      • /upload, /status/, /download/ work for EITHER Faraz or Usman (Usman's
+        page uses them to process and download his labels)
+      • everything else is Faraz's — needs the main (or admin) login"""
+    p = request.path or '/'
+    if (p == '/login' or p.startswith('/usman/login') or p.startswith('/admin/login')
+            or p.startswith('/static/') or p == '/favicon.ico'):
+        return None
+    # Let the per-area decorators handle these.
+    if p == '/usman' or p.startswith('/usman/') or p.startswith('/admin'):
+        return None
+    main = session.get('main_logged_in')
+    usman = session.get('usman_logged_in')
+    admin = session.get('admin_logged_in')
+    # Shared processing endpoints — reachable by either login.
+    if p == '/upload' or p.startswith('/status/') or p.startswith('/download/'):
+        if main or usman or admin:
+            return None
+        return redirect('/login')
+    # Everything else is Faraz's area.
+    if main or admin:
+        return None
+    return redirect('/login')
+
+
+@app.route('/usman')
+@usman_required
+def usman_home():
+    """Usman's own label-printing page — Amazon + Easy Ship only. Everything he
+    uploads here is counted under his account automatically. Self-contained so it
+    needs no change to the main index.html."""
+    return '''<!DOCTYPE html>
+<html><head><title>Label Printing</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font-family: sans-serif; background:#f5f4f0; margin:0; padding:1.25rem; color:#1a1916; }
+  .wrap { max-width:620px; margin:0 auto; }
+  h1 { font-size:1.3rem; margin:0 0 0.2rem; }
+  .sub { color:#666; font-size:13px; margin-bottom:1rem; }
+  .modes { display:flex; gap:10px; margin-bottom:1rem; }
+  .mode { flex:1; padding:12px; text-align:center; background:#fff; border:2px solid #e5e3de; border-radius:8px; cursor:pointer; font-weight:600; font-size:14px; }
+  .mode.active { border-color:#1a7f37; background:#eaf7ee; }
+  .drop { background:#fff; border:2px dashed #cfcabf; border-radius:10px; padding:1.5rem; text-align:center; color:#666; cursor:pointer; }
+  .drop.over { border-color:#1a7f37; background:#f0faf2; }
+  #fileList { font-size:13px; color:#444; margin:0.6rem 0; }
+  button.go { margin-top:0.8rem; width:100%; padding:12px; background:#1a7f37; color:#fff; border:none; border-radius:8px; font-size:15px; font-weight:600; cursor:pointer; }
+  button.go:disabled { background:#9cc2a8; cursor:default; }
+  .bar { height:10px; background:#e5e3de; border-radius:6px; overflow:hidden; margin-top:1rem; display:none; }
+  .bar > div { height:100%; width:0; background:#1a7f37; transition:width .3s; }
+  #msg { font-size:13px; color:#444; margin-top:0.6rem; min-height:18px; }
+  a.dl { display:none; margin-top:1rem; background:#1a7f37; color:#fff; padding:12px; border-radius:8px; text-decoration:none; text-align:center; font-weight:600; }
+  .results { margin-top:1rem; }
+  .r { background:#fff; border:1px solid #e5e3de; border-radius:7px; padding:8px 10px; margin-bottom:6px; font-size:13px; }
+  .r.warn { border-color:#f59e0b; background:#fffbeb; }
+  .r .sku { font-family:monospace; font-size:12px; }
+  .r .flag { color:#b45309; font-size:12px; }
+  .top { display:flex; justify-content:space-between; align-items:center; }
+  a.out { color:#2563eb; text-decoration:none; font-size:13px; }
+</style></head>
+<body><div class="wrap">
+  <div class="top"><h1>Label Printing</h1><a class="out" href="/usman/logout">Log out</a></div>
+  <div class="sub">Upload your Amazon or Easy Ship label PDFs. They'll be stamped and merged ready to print.</div>
+  <div class="modes">
+    <div class="mode active" data-mode="amazon">Amazon</div>
+    <div class="mode" data-mode="easyship">Easy Ship</div>
+  </div>
+  <div class="drop" id="drop">Tap to choose PDF files (or a .zip) — you can pick several</div>
+  <input type="file" id="file" multiple accept=".pdf,.zip" style="display:none">
+  <div id="fileList"></div>
+  <button class="go" id="go" disabled>Process labels</button>
+  <div class="bar" id="bar"><div id="fill"></div></div>
+  <div id="msg"></div>
+  <a class="dl" id="dl">⬇ Download labels</a>
+  <div class="results" id="results"></div>
+</div>
+<script>
+  var mode='amazon', files=[];
+  document.querySelectorAll('.mode').forEach(function(m){
+    m.onclick=function(){ document.querySelectorAll('.mode').forEach(function(x){x.classList.remove('active')});
+      m.classList.add('active'); mode=m.dataset.mode; };
+  });
+  var drop=document.getElementById('drop'), fileInput=document.getElementById('file');
+  drop.onclick=function(){ fileInput.click(); };
+  ['dragover','dragenter'].forEach(function(e){ drop.addEventListener(e,function(ev){ev.preventDefault(); drop.classList.add('over');});});
+  ['dragleave','drop'].forEach(function(e){ drop.addEventListener(e,function(ev){ev.preventDefault(); drop.classList.remove('over');});});
+  drop.addEventListener('drop',function(ev){ files=Array.from(ev.dataTransfer.files); showFiles(); });
+  fileInput.onchange=function(){ files=Array.from(fileInput.files); showFiles(); };
+  function showFiles(){
+    var g=document.getElementById('go');
+    if(files.length){ document.getElementById('fileList').textContent=files.length+' file(s): '+files.map(function(f){return f.name;}).join(', '); g.disabled=false; }
+    else { document.getElementById('fileList').textContent=''; g.disabled=true; }
+  }
+  document.getElementById('go').onclick=function(){
+    if(!files.length) return;
+    var fd=new FormData(); fd.append('mode',mode);
+    files.forEach(function(f){ fd.append('files',f); });
+    document.getElementById('go').disabled=true;
+    document.getElementById('bar').style.display='block';
+    document.getElementById('dl').style.display='none';
+    document.getElementById('results').innerHTML='';
+    document.getElementById('msg').textContent='Uploading...';
+    fetch('/upload',{method:'POST',body:fd}).then(function(r){return r.json();}).then(function(d){
+      if(d.error){ document.getElementById('msg').textContent='Error: '+d.error; document.getElementById('go').disabled=false; return; }
+      poll(d.job_id);
+    }).catch(function(e){ document.getElementById('msg').textContent='Error: '+e; document.getElementById('go').disabled=false; });
+  };
+  function poll(job){
+    var iv=setInterval(function(){
+      fetch('/status/'+job).then(function(r){return r.json();}).then(function(d){
+        document.getElementById('fill').style.width=(d.progress||0)+'%';
+        document.getElementById('msg').textContent=d.message||'';
+        if(d.status==='done'){ clearInterval(iv); finish(job,d); }
+        else if(d.status==='error'){ clearInterval(iv); document.getElementById('msg').textContent='Error: '+(d.message||'failed'); document.getElementById('go').disabled=false; }
+      });
+    },1200);
+  }
+  function finish(job,d){
+    document.getElementById('go').disabled=false;
+    var dl=document.getElementById('dl'); dl.href='/download/'+job; dl.style.display='block';
+    var out=document.getElementById('results'), html='';
+    (d.results||[]).forEach(function(r){
+      var warn=r.needs_check; var skus=(r.items||[]).map(function(i){return i.sku+' ×'+i.qty;}).join(', ');
+      html+='<div class="r'+(warn?' warn':'')+'"><div class="sku">'+(skus||'')+'</div>'+
+            (r.warn_reason?'<div class="flag">⚠ '+r.warn_reason+'</div>':'')+'</div>';
+    });
+    out.innerHTML=html;
+  }
+</script>
+</body></html>'''
+
+
 def render_group_html(g_idx, canonical, variants):
     """Render a single confirmed-alias group's HTML (used both for full page render and AJAX patches).
     Compact grid-cell card: canonical name + add button on top, variant chips wrap below (hover reveals delete ×)."""
@@ -3979,6 +5209,7 @@ def _pick_list_totals_query(monday, next_monday, tab_filter):
         SELECT sku, SUM(qty) AS total_qty, COUNT(DISTINCT job_id) AS batches
         FROM pick_list_entries
         WHERE created_at >= %s AND created_at < %s
+          AND (owner IS NULL OR owner <> 'USMAN')
     '''
     params = [monday, next_monday]
     if tab_filter in ('amazon', 'thirdparty', 'easyship', 'evri_direct'):
