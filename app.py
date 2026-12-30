@@ -247,7 +247,7 @@ def get_next_batch_id():
         return 'A'
 
 
-# ── LABEL FILE STORAGE (2-day rolling retention) + PICK LIST HISTORY ────────
+# ── LABEL FILE STORAGE (31-day rolling retention) + PICK LIST HISTORY ───────
 
 # How long finished label PDFs are kept and remain downloadable. Was 2 days;
 # raised to 31 so a label can be found and reprinted up to a month later.
@@ -355,7 +355,7 @@ def batch_fingerprint_seen(batch_fp, tab):
 
 def save_label_file(job_id, tab, batch_id, filename, file_bytes):
     """Store a finished merged-labels PDF in the DB, keyed by job_id, so
-    /download/<job_id> keeps working for 2 days even across app restarts.
+    /download/<job_id> keeps working for LABEL_RETENTION_DAYS even across app restarts.
     batch_id is stored alongside so the front-end history list can show it."""
     try:
         conn = get_db()
@@ -1296,7 +1296,9 @@ def esc_js(s):
 def admin_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if not session.get('admin_logged_in'):
+        # Faraz's main login reaches the admin pages too (same owner), so the
+        # menu links work without a second password prompt.
+        if not (session.get('admin_logged_in') or session.get('main_logged_in')):
             return redirect('/admin/login')
         return f(*args, **kwargs)
     return decorated
@@ -3767,7 +3769,7 @@ def status(job_id):
 @app.route('/download/<job_id>')
 def download(job_id):
     # Served from the DB, not the (ephemeral) filesystem or the in-memory
-    # jobs dict, so downloads keep working for 2 days even across app
+    # jobs dict, so downloads keep working for the full retention window even across app
     # restarts/redeploys — see label_files / cleanup_old_label_files().
     try:
         conn = get_db()
@@ -3779,7 +3781,7 @@ def download(job_id):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
     if not row:
-        return jsonify({'error': 'Not ready, or this file has expired (labels are kept for 2 days)'}), 404
+        return jsonify({'error': 'Not ready, or this file has expired (labels are kept for %d days — check the Label Archive)' % LABEL_RETENTION_DAYS}), 404
     filename, file_data = row
     return send_file(io.BytesIO(bytes(file_data)), as_attachment=True,
                      download_name=filename, mimetype='application/pdf')
@@ -4630,15 +4632,16 @@ def download_evri_csv(job_id):
 
 @app.route('/label-history')
 def label_history():
-    """Every currently-retained label file (31-day rolling window, oldest
-    already swept out by cleanup_old_label_files), most recent first — this
-    is what the front-page "Recent Label Files" list reads from."""
+    """The front-page "Recent Label Files" list: only the last 2 days, so the
+    home page stays short. Everything is still kept for 31 days and browsable
+    on /label-archive — this list is just the recent view."""
     try:
         conn = get_db()
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute('''
             SELECT job_id, tab, batch_id, filename, created_at
             FROM label_files
+            WHERE created_at >= NOW() - INTERVAL '2 days'
             ORDER BY created_at DESC
             LIMIT 100
         ''')
