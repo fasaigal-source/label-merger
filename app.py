@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os, re, io, csv, json, zipfile, tempfile, threading, uuid, string, hashlib, html as html_module
+from urllib.parse import quote
 from openpyxl import Workbook
 from openpyxl.styles import Font
 from pathlib import Path
@@ -213,6 +214,19 @@ def init_db():
                 mixed BOOLEAN NOT NULL DEFAULT FALSE,
                 created_at TIMESTAMP NOT NULL DEFAULT NOW(),
                 UNIQUE (order_id, tracking_number)
+            )
+        ''')
+        # Review list: Usman SKUs seen (detected as his by brand or an 'as Usman'
+        # upload) that are NOT on his list yet, so Faraz knows what to add.
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS usman_sku_review (
+                normalized_key TEXT PRIMARY KEY,
+                raw_sku TEXT NOT NULL,
+                sample_title TEXT NOT NULL DEFAULT '',
+                times_seen INTEGER NOT NULL DEFAULT 1,
+                resolved BOOLEAN NOT NULL DEFAULT FALSE,
+                first_seen TIMESTAMP NOT NULL DEFAULT NOW(),
+                last_seen TIMESTAMP NOT NULL DEFAULT NOW()
             )
         ''')
         conn.commit()
@@ -575,7 +589,7 @@ def get_canonical_sku(raw_sku):
 OWNER_USMAN = 'USMAN'
 OWNER_ME = 'ME'
 
-# (amazon_sku, our_code, note) — auto-generated from the v16 workbook, 428 rows.
+# (amazon_sku, our_code, note) — auto-generated from the v17 workbook, 428 rows.
 OWNER_SKU_SEED = [
     ('YN-NA9X-P4C5', 'B-FLT-BL-D', ''),
     ('5C-J9PY-ZEGG', 'B-FLT-BL-S', ''),
@@ -804,8 +818,8 @@ OWNER_SKU_SEED = [
     ('A2-1AMV-WPYM', 'FTD25-DE-SD', ''),
     ('AX-YGXY-35AF', 'DOG-RD-PAW-L', ''),
     ('5K-C7LC-R3VB', 'BLST-SD+BK', ''),
-    ('33-QS7F-Z5RN', 'VAL-FTD-WH-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
-    ('3I-YUY4-UHWU', 'VAL-FTD-WH-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('33-QS7F-Z5RN', 'VAL-WH-S', ''),
+    ('3I-YUY4-UHWU', 'VAL-WH-D', ''),
     ('AW-1X94-57AK', 'DRFT-CV-GRY-P1', ''),
     ('3K-OGWG-ANFK', 'CUSH-16-P4', ''),
     ('WH-4Y6O-A14Q', 'FM-14X14X1', ''),
@@ -815,20 +829,20 @@ OWNER_SKU_SEED = [
     ('XQ-267H-CPYO', 'FLT-MB-SK', ''),
     ('5J-7ZHH-YN0G', 'FLT-FU-S', ''),
     ('H9-WYY4-Q0M3', 'BLST-S+RD', ''),
-    ('JO-74FV-QDSH', 'VAL-FTD-PK-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
-    ('SX-SR73-IDMB', 'VAL-FTD-WH-K', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('JO-74FV-QDSH', 'VAL-PK-D', ''),
+    ('SX-SR73-IDMB', 'VAL-WH-K', ''),
     ('NX-9TYX-OU5R', 'DRFT-NV-P1', ''),
     ('LA-733P-G09A', 'WOOL-P2', ''),
     ('V7-QZSD-GQRJ', 'BLST-D+BL', ''),
-    ('TB-EDMK-8O48', 'VAL-FTD-CR-K', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('TB-EDMK-8O48', 'VAL-CR-K', ''),
     ('PU-2ZN2-V85I', 'DRFT-TRD-P1', ''),
     ('B4-MVVQ-GR8T', 'FLT-PCH-S', ''),
     ('FR-LI4V-EQO7', 'FLT-WH-S', ''),
     ('2P-DKDK-FAJJ', 'QPTR-P1', ''),
     ('BAMB-3FT', 'LNB-S', ''),
     ('7G-050G-ICB1', 'BLST-D+GRY', ''),
-    ('CJ-SHVE-NBO2', 'VAL-FTD-MB-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
-    ('LH-OYJT-HNJF', 'VAL-FTD-RD-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('CJ-SHVE-NBO2', 'VAL-MB-D', ''),
+    ('LH-OYJT-HNJF', 'VAL-RD-D', ''),
     ('OF-X01V-GQ5R', 'PC-PK', ''),
     ('YN-Y8PP-DK2T', 'SEAT-BR-P4', ''),
     ('GJ-UTL8-5VQ2', 'VPC-CR', ''),
@@ -845,36 +859,36 @@ OWNER_SKU_SEED = [
     ('0L-058B-C4ZC', 'T200-FTD40-WH-SD', ''),
     ('48-CKYV-Z7A9', 'DOG-BK-PAW-L', ''),
     ('YR-7U64-M6SD', 'WOOL-P1', ''),
-    ('YD-XJ0B-0EHN', 'VAL-FTD-GRY-K', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('YD-XJ0B-0EHN', 'VAL-GRY-K', ''),
     ('P5-4DI0-QXZ3', 'FTD40-RD-K', ''),
     ('VD-VUUI-EKKP', 'FTD40-TL-K', ''),
-    ('98-AIAP-ET3X', 'VAL-FTD-NV-K', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('98-AIAP-ET3X', 'VAL-NV-K', ''),
     ('SL-9C6P-A09Q', 'DRFT-PK-P1', ''),
     ('K9-WLWI-1NP8', 'VAL-MG-D', ''),
     ('U9-ZG6W-TV69', 'B-FTD25-WH-K', ''),
     ('1M-J9FD-DTKD', 'B-PC-WH', ''),
     ('17-DQAA-25NL', 'CUSH-18-P6', ''),
     ('BAMB-4FT', 'LNB-SD', ''),
-    ('14-9YT8-EY9K', 'VAL-FTD-SBL-SD', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('14-9YT8-EY9K', 'VAL-SBL-SD', ''),
     ('N9-ATRW-2KI8', 'DOG-FUR-GIRAFFE-L', ''),
     ('N9-ATS2-2KI8', 'DOG-FUR-GRY-L', ''),
-    ('LP-2D61-QCZ5', 'VAL-FTD-WH-SD', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
-    ('GE-A9PS-HSDH', 'VAL-FTD-TL-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
-    ('4L-2T2E-HGPD', 'VAL-FTD-BK-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('LP-2D61-QCZ5', 'VAL-WH-SD', ''),
+    ('GE-A9PS-HSDH', 'VAL-TL-D', ''),
+    ('4L-2T2E-HGPD', 'VAL-BK-S', ''),
     ('18-1', 'FM-18X18X1-P2', ''),
-    ('63-UPEJ-FLRM', 'VAL-FTD-DE-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
-    ('ZB-YY60-2VJO', 'VAL-FTD-SBL-SD', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('63-UPEJ-FLRM', 'VAL-DE-D', ''),
+    ('ZB-YY60-2VJO', 'VAL-SBL-SD', ''),
     ('BS-Y7Q2-IUVT', 'BLST-SD+CR', ''),
     ('P6-WBZW-MSK8', 'FM-18X18X1', ''),
     ('IL-4C0W-DRRO', 'FLT-CR-D', ''),
     ('UW-FCSS-T81Q', 'PC-CR', ''),
     ('FG-FUVE-IJZ0', 'FTD25-CR-D', ''),
     ('E9-HEQQ-PS64', 'CUSH-20-P2', ''),
-    ('XD-JB3R-XU4V', 'VAL-FTD-BR-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
-    ('6T-RIB1-SZ31', 'VAL-FTD-FU-SK', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('XD-JB3R-XU4V', 'VAL-BR-S', ''),
+    ('6T-RIB1-SZ31', 'VAL-FU-SK', ''),
     ('LE-YI5Z-2XP9', 'BLST-SK+WH', ''),
     ('5J-Z18D-I0T5', 'FTD40-RBL-D', ''),
-    ('WF-07I5-U516', 'VAL-FTD-CR-D', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('WF-07I5-U516', 'VAL-CR-D', ''),
     ('G4-NSYV-B6TQ', 'FM-24X24X2-P2', ''),
     ('J4-DNPB-6Z64', 'DOG-FUR-GRY-XL', ''),
     ('QUILTED-HP4', 'QLT-P4', ''),
@@ -884,7 +898,7 @@ OWNER_SKU_SEED = [
     ('NU-82UF-GR5R', 'BLST-SK+MB', ''),
     ('BAMB-4.6FT', 'LNB-D', ''),
     ('65-9JRE-D1XR', 'FLT-RBL-S', ''),
-    ('BW-CWKJ-WE9J', 'VAL-FTD-PK-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('BW-CWKJ-WE9J', 'VAL-PK-S', ''),
     ('54-8LU6-CCXE', 'U-6050+PK', ''),
     ('18-2', 'FM-18X18X2-P2', ''),
     ('UE-MSCA-V8KH', 'CUSH-14-P2', ''),
@@ -967,7 +981,7 @@ OWNER_SKU_SEED = [
     ('ZI-YRXP-XE5H', 'BLST-S+CR', ''),
     ('AJ-MNZB-QFAS', 'BLST-S+GRY', ''),
     ('ZU-IMH9-6HB0', 'BLST-SD+MB', ''),
-    ('4U-35LF-VQ2G', 'VAL-FTD-MG-SD', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('4U-35LF-VQ2G', 'VAL-MG-SD', ''),
     ('K2-4EZH-BNZX', 'BLST-K+WH', ''),
     ('PR-6IW3-375Q', 'DOG-GN-PAW-L', ''),
     ('B8-I88T-QZUH', 'FM-22X22X2', ''),
@@ -994,7 +1008,7 @@ OWNER_SKU_SEED = [
     ('5W-ONU6-2O1B', 'BLST-D+MG', ''),
     ('GS-D3LS-740B', 'FLT-WH-K', ''),
     ('M7-7Q0X-IFFA', 'BLST-SK+PCH', ''),
-    ('7G-G0TM-233G', 'VAL-FTD-GRY-S', 'CHECK: fitted valance. Same item as the frilled one (VAL)? If so, drop FTD.'),
+    ('7G-G0TM-233G', 'VAL-GRY-S', ''),
     ('IH-I55L-PZS8', 'FTD40-WH-K', ''),
     ('1D-CJ5A-YSKD', 'FM-20X20X1-P2', ''),
     ('LG-4ETC-XCNR', 'DOG-BL-BONE-XL', ''),
@@ -1105,6 +1119,60 @@ def force_items_owner(items, force_owner):
             had_unknown = True
         it['owner'] = force_owner
     return had_unknown
+
+
+# Usman's brands, read off the packing/Evri slip. These identify his orders even
+# when the exact SKU isn't on his list yet — his brands never overlap with
+# Faraz's (Nod Off, Sleep & Snuggle, Pillow Factory). Easy to extend: add a
+# lower-case brand word/phrase. Matched as a case-insensitive substring.
+USMAN_BRANDS = [
+    'dulce lino', 'haani', 'queens land', 'ridas', 'marilyn bed', 'plain fabric',
+]
+
+def text_is_usman_brand(text):
+    if not text:
+        return False
+    t = text.lower()
+    return any(b in t for b in USMAN_BRANDS)
+
+def apply_usman_brand(items, text):
+    """If the order's slip shows one of Usman's brands, count the whole order as
+    his — even if its SKU isn't mapped yet. Returns True if it applied."""
+    if not text_is_usman_brand(text):
+        return False
+    force_items_owner(items, OWNER_USMAN)
+    return True
+
+def save_usman_sku_review(items, title=''):
+    """Log Usman SKUs that were detected (by brand or by an 'as Usman' upload)
+    but are NOT on his list yet, so Faraz can see exactly what still needs a
+    code. Keyed by the raw SKU; counts repeats. Never auto-deleted."""
+    flagged = [it for it in items if it.get('unknown_for_owner')
+               and it.get('sku') and it['sku'] not in _SKU_SENTINELS]
+    if not flagged:
+        return
+    snippet = (title or '').strip().replace('\n', ' ')[:120]
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        for it in flagged:
+            raw = it['sku']
+            nk = normalize_sku_key(raw)
+            cur.execute('''
+                INSERT INTO usman_sku_review (normalized_key, raw_sku, sample_title, times_seen, last_seen)
+                VALUES (%s, %s, %s, 1, NOW())
+                ON CONFLICT (normalized_key) DO UPDATE SET
+                    raw_sku = EXCLUDED.raw_sku,
+                    sample_title = CASE WHEN EXCLUDED.sample_title <> '' THEN EXCLUDED.sample_title
+                                        ELSE usman_sku_review.sample_title END,
+                    times_seen = usman_sku_review.times_seen + 1,
+                    last_seen = NOW()
+            ''', (nk, raw, snippet))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f"Usman SKU review log error: {e}")
 
 
 def get_unmapped_skus():
@@ -1381,7 +1449,7 @@ def find_qty_from_column(page):
 def extract_items_from_pdf(pdf_path):
     pages = convert_from_path(str(pdf_path), dpi=300)
     if len(pages) < 2:
-        return [], '', False, False
+        return [], '', False, False, ''
 
     rm_label = is_royal_mail_label(pages[0])
 
@@ -1454,7 +1522,7 @@ def extract_items_from_pdf(pdf_path):
             item['raw_sku'] = sku
         items.append(item)
 
-    return items, order_id, rm_label, qty_confident
+    return items, order_id, rm_label, qty_confident, full_text
 
 
 # ── OVERLAY FUNCTIONS ─────────────────────────────────────────────────────────
@@ -1784,14 +1852,19 @@ def run_job(job_id, pdf_files, tmpdir):
         fname = Path(pdf_path).name
         update(int((i / total) * 40), 'Reading ' + str(i+1) + '/' + str(total) + ': ' + fname)
         try:
-            items, order_id, rm_label, qty_confident = extract_items_from_pdf(pdf_path)
+            items, order_id, rm_label, qty_confident, slip_text = extract_items_from_pdf(pdf_path)
             if not items:
                 items = [{'sku': 'NOT FOUND', 'qty': '?'}]
 
             needs_check = not qty_confident
-            # Usman-session upload: force every line to his account.
-            if force_owner and force_items_owner(items, force_owner):
+            # Owner: an 'as Usman' upload forces his account; otherwise his brand
+            # on the slip counts the order as his even if the SKU isn't mapped.
+            if force_owner:
+                if force_items_owner(items, force_owner):
+                    needs_check = True
+            elif apply_usman_brand(items, slip_text):
                 needs_check = True
+            save_usman_sku_review(items, slip_text)
 
             extracted.append({
                 'path': pdf_path, 'file': fname,
@@ -2363,6 +2436,7 @@ def process_easyship(job_id, pdf_files, tmpdir):
                     items.append(it)
                 if force_owner:
                     force_items_owner(items, force_owner)
+                    save_usman_sku_review(items)
                 page_entries.append({
                     'path': path, 'index': pidx, 'items': items,
                     'sort_key': items[0]['sku'].upper() if items else 'ZZZZ'
@@ -2551,6 +2625,7 @@ def process_thirdparty(job_id, pdf_files, tmpdir):
 
     update(0, 'Reading 3rd-party labels...')
     run_label = datetime.now(ZoneInfo('Europe/London')).strftime('%H%M')
+    force_owner = job_force_owner.get(job_id)
 
     # 1. collect every page across all uploaded PDFs + read its SKU/qty,
     #    then map each raw SKU through the shared alias/canonical system
@@ -2582,6 +2657,11 @@ def process_thirdparty(job_id, pdf_files, tmpdir):
                         page_text = plumb_page.extract_text() or ''
                     except Exception:
                         page_text = ''
+                    if force_owner:
+                        force_items_owner(items, force_owner)
+                    else:
+                        apply_usman_brand(items, page_text)
+                    save_usman_sku_review(items, page_text)
                     page_img = page_images[pidx] if pidx < len(page_images) else None
                     page_entries.append({
                         'path': path, 'index': pidx, 'items': items,
@@ -3307,6 +3387,7 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
 
     update(0, 'Reading Evri Direct labels...')
     run_label = datetime.now(ZoneInfo('Europe/London')).strftime('%H%M')
+    force_owner = job_force_owner.get(job_id)
 
     # 1. Pair pages (label + packing slip) and extract data
     page_entries = []
@@ -3319,12 +3400,17 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
 
                     # Extract SKU from paired packing slip (next page)
                     raw_items = []
+                    slip_text = ''
                     if pidx + 1 < num_pages:
                         slip_page = plumb.pages[pidx + 1]
                         try:
                             raw_items = extract_evri_direct_items(slip_page)
                         except Exception as ex:
                             print(f"Evri Direct: slip extraction failed page {pidx+1}: {ex}")
+                        try:
+                            slip_text = slip_page.extract_text() or ''
+                        except Exception:
+                            slip_text = ''
 
                     # Map through canonical SKU system
                     items = []
@@ -3339,6 +3425,13 @@ def process_evri_direct(job_id, pdf_files, tmpdir):
                         if was_mapped:
                             it['raw_sku'] = raw_sku
                         items.append(it)
+                    # Owner: 'as Usman' upload forces his account; else his brand
+                    # on the slip counts the order as his even if SKU unmapped.
+                    if force_owner:
+                        force_items_owner(items, force_owner)
+                    else:
+                        apply_usman_brand(items, slip_text)
+                    save_usman_sku_review(items, slip_text)
 
                     # Extract postcode from label text layer (no OCR needed)
                     try:
@@ -3702,6 +3795,10 @@ def upload():
     is_usman = bool(session.get('usman_logged_in'))
     if is_usman and mode not in ('amazon', 'easyship'):
         mode = 'amazon'
+    # Faraz's "Upload as Usman" button: count this whole upload as his, same as
+    # his login (works on any tab, incl. for SKUs not yet on his list).
+    as_usman = request.form.get('as_usman') in ('1', 'true', 'on', 'yes')
+    force_usman = is_usman or as_usman
 
     uploaded = request.files.getlist('files') or request.files.getlist('file')
     if not uploaded:
@@ -3731,7 +3828,7 @@ def upload():
     # previous one (handled in save_pick_list_entries) so totals don't inflate.
     batch_fp = compute_batch_fingerprint(pdf_files)
     batch_fingerprints[job_id] = batch_fp
-    if is_usman:
+    if force_usman:
         job_force_owner[job_id] = OWNER_USMAN
     repeat_note = None
     if batch_fingerprint_seen(batch_fp, tab):
@@ -4063,6 +4160,136 @@ def admin_owner_skus():
   <table>
     <tr><th>Amazon SKU</th><th>Our code</th><th>Owner</th><th>Note</th></tr>
     {rows_html}
+  </table>
+</body></html>'''
+
+
+def _add_owner_sku(amazon_sku, our_code, note=''):
+    """Upsert one Usman SKU mapping. Returns (ok, message)."""
+    amazon_sku = (amazon_sku or '').strip()
+    our_code = (our_code or '').strip()
+    if not amazon_sku or not our_code:
+        return False, 'Both Amazon SKU and our code are required'
+    nk = normalize_sku_key(amazon_sku)
+    if not nk:
+        return False, 'Amazon SKU is not valid'
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute('SELECT 1 FROM sku_aliases WHERE normalized_key = %s LIMIT 1', (nk,))
+        collides = cur.fetchone() is not None
+        cur.execute('''
+            INSERT INTO owner_skus (normalized_key, amazon_sku, our_code, owner, note, collides)
+            VALUES (%s, %s, %s, 'USMAN', %s, %s)
+            ON CONFLICT (normalized_key) DO UPDATE SET
+                amazon_sku = EXCLUDED.amazon_sku, our_code = EXCLUDED.our_code,
+                owner = 'USMAN', note = EXCLUDED.note, collides = EXCLUDED.collides
+        ''', (nk, amazon_sku, our_code, note, collides))
+        # clear it from the review queue if it was waiting
+        cur.execute('UPDATE usman_sku_review SET resolved = TRUE WHERE normalized_key = %s', (nk,))
+        conn.commit()
+        cur.close()
+        conn.close()
+        return True, f'Saved {amazon_sku} → {our_code}' + (' (⚠ also one of your SKUs — check)' if collides else '')
+    except Exception as e:
+        return False, f'Error: {e}'
+
+
+@app.route('/admin/add-owner-sku', methods=['POST'])
+@admin_required
+def admin_add_owner_sku():
+    """Manually add/update one of Usman's SKUs (Amazon SKU → our code). Used by
+    the review page and the add box on the owner-SKUs page."""
+    ok, msg = _add_owner_sku(request.form.get('amazon_sku'),
+                             request.form.get('our_code'),
+                             request.form.get('note', ''))
+    back = request.form.get('back', '/usman-sku-review')
+    sep = '&' if '?' in back else '?'
+    return redirect(f"{back}{sep}msg={quote(msg)}")
+
+
+@app.route('/usman-sku-review')
+@admin_required
+def usman_sku_review():
+    """SKUs detected as Usman's (by brand or an 'as Usman' upload) that aren't on
+    his list yet — add a code here in two clicks instead of resending the sheet."""
+    try:
+        conn = get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute('''
+            SELECT normalized_key, raw_sku, sample_title, times_seen, last_seen
+            FROM usman_sku_review WHERE resolved = FALSE
+            ORDER BY last_seen DESC
+        ''')
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+    def esc(s):
+        return html_module.escape(str(s if s is not None else ''))
+    msg = request.args.get('msg', '')
+    tz = ZoneInfo('Europe/London')
+    rows_html = []
+    for r in rows:
+        dt = r['last_seen']
+        if dt is not None:
+            dt = dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=ZoneInfo('UTC')).astimezone(tz)
+        rows_html.append(
+            '<tr>'
+            f'<td class="mono">{esc(r["raw_sku"])}</td>'
+            f'<td class="title">{esc(r["sample_title"])}</td>'
+            f'<td>{esc(r["times_seen"])}</td>'
+            f'<td>{esc(dt.strftime("%d %b %H:%M")) if dt else ""}</td>'
+            '<td><form method="post" action="/admin/add-owner-sku" style="display:flex;gap:6px;">'
+            f'<input type="hidden" name="amazon_sku" value="{esc(r["raw_sku"])}">'
+            '<input type="hidden" name="back" value="/usman-sku-review">'
+            '<input name="our_code" placeholder="our code" required '
+            'style="padding:4px 6px;font-family:monospace;width:140px;">'
+            '<button type="submit" style="padding:4px 12px;background:#1a7f37;color:#fff;border:none;border-radius:5px;cursor:pointer;">Save</button>'
+            '</form></td>'
+            '</tr>')
+    if not rows:
+        rows_html.append('<tr><td colspan="5" class="empty">Nothing waiting — all detected SKUs are on the list.</td></tr>')
+
+    msg_html = f'<div class="msg">{esc(msg)}</div>' if msg else ''
+    return f'''<!DOCTYPE html>
+<html><head><title>Usman — SKUs to add</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body {{ font-family: sans-serif; background:#f5f4f0; margin:0; padding:1.5rem; }}
+  h1 {{ font-size:1.4rem; margin:0 0 0.25rem; }}
+  .sub {{ color:#666; font-size:13px; margin-bottom:1rem; }}
+  .msg {{ background:#dcfce7; border:1px solid #16a34a; padding:8px 12px; border-radius:5px; margin-bottom:1rem; font-size:13px; }}
+  table {{ border-collapse:collapse; width:100%; max-width:900px; background:#fff; }}
+  th, td {{ text-align:left; padding:7px 10px; border-bottom:1px solid #e5e3de; font-size:13px; vertical-align:middle; }}
+  th {{ background:#efece5; }}
+  td.mono {{ font-family:monospace; font-size:12px; }}
+  td.title {{ color:#555; font-size:12px; max-width:360px; }}
+  .empty {{ color:#777; text-align:center; }}
+  a.home {{ color:#2563eb; text-decoration:none; font-size:13px; }}
+  .addbox {{ background:#fff; border:1px solid #e5e3de; border-radius:8px; padding:12px; margin:1rem 0; max-width:900px; }}
+  .addbox input {{ padding:5px 7px; margin-right:6px; }}
+  .addbox button {{ padding:5px 14px; background:#1a1916; color:#fff; border:none; border-radius:5px; cursor:pointer; }}
+</style></head>
+<body>
+  <a class="home" href="/">&larr; Back</a>
+  <h1>Usman — SKUs to add</h1>
+  <div class="sub">Detected as Usman's but not on his list yet. Type the code and Save — it's added to his list straight away.</div>
+  {msg_html}
+  <div class="addbox">
+    <form method="post" action="/admin/add-owner-sku">
+      <input type="hidden" name="back" value="/usman-sku-review">
+      <input name="amazon_sku" placeholder="Amazon SKU" required style="font-family:monospace;width:180px;">
+      <input name="our_code" placeholder="Our code" required style="font-family:monospace;width:160px;">
+      <button type="submit">Add SKU</button>
+    </form>
+    <div style="font-size:12px;color:#777;margin-top:6px;">Add any SKU manually here, whether or not it's in the list below.</div>
+  </div>
+  <table>
+    <tr><th>Amazon SKU</th><th>Seen on</th><th>Times</th><th>Last seen</th><th>Add code</th></tr>
+    {''.join(rows_html)}
   </table>
 </body></html>'''
 
