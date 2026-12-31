@@ -121,6 +121,7 @@
     <a href="/label-archive" style="color:#fff;text-decoration:none;font-size:13px;font-weight:600;opacity:0.5;">Label Archive</a>
     <a href="/tracking-archive" style="color:#fff;text-decoration:none;font-size:13px;font-weight:600;opacity:0.5;">Tracking Archive</a>
     <a href="/usman-records" style="color:#fff;text-decoration:none;font-size:13px;font-weight:600;opacity:0.5;">Usman Records</a>
+    <a href="/usman-sku-review" style="color:#fff;text-decoration:none;font-size:13px;font-weight:600;opacity:0.5;">SKUs to Add</a>
     <a href="/admin/pick-list-totals" style="color:#fff;text-decoration:none;font-size:13px;font-weight:600;opacity:0.5;">Pick List Totals</a>
     <a href="/admin/owner-skus" style="color:#fff;text-decoration:none;font-size:13px;font-weight:600;opacity:0.5;">Owner SKUs</a>
     <a href="/logout" style="color:#fff;text-decoration:none;font-size:13px;font-weight:600;opacity:0.5;">Log out</a>
@@ -154,6 +155,11 @@
       <input type="file" id="file-input" accept=".zip,.pdf" multiple style="display:none" onchange="filesSelected(this.files)">
     </div>
     <div id="file-list"></div>
+
+    <label style="display:flex;align-items:center;gap:8px;margin-top:0.75rem;font-size:13px;color:var(--text);cursor:pointer;">
+      <input type="checkbox" id="as-usman" style="width:16px;height:16px;cursor:pointer;">
+      This upload is <strong>Usman's</strong> — count it all under his account
+    </label>
 
     <button id="process-btn" onclick="startProcessing()">
       ▶ Click to start processing
@@ -277,6 +283,8 @@ async function startProcessing() {
 
   const form = new FormData();
   form.append('mode', uploadMode);
+  const asUsman = document.getElementById('as-usman');
+  if (asUsman && asUsman.checked) form.append('as_usman', '1');
   // If single ZIP, send as-is. If PDFs, send all.
   for (let f of selectedFiles) form.append('files', f);
 
