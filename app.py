@@ -445,6 +445,18 @@ def normalize_sku_key(sku):
     key = re.sub(r'-{2,}', '-', key)
     return key
 
+def _clean_raw_sku(sku):
+    """Strip trailing slip text that sometimes leaks into the SKU column, e.g.
+    'U2-QEMD-B7D4 Item total £9.99' → 'U2-QEMD-B7D4'. A real SKU never contains
+    '£' or the words 'item total', so cutting there is safe."""
+    if not sku:
+        return sku
+    s = re.split(r'(?i)\bitem\s+total\b', sku)[0]
+    s = s.split('£')[0]
+    # also drop a trailing bare price like '9.99' or '10.99' left dangling
+    s = re.sub(r'\s+\d+\.\d{2}\s*$', '', s)
+    return re.sub(r'\s+', ' ', s).strip().rstrip(',').strip()
+
 def legacy_sku_key(sku):
     """The pre-dot-preservation key (dots stripped). Used only as a fallback so
     aliases confirmed before normalize_sku_key kept dots still resolve."""
@@ -1497,6 +1509,7 @@ def extract_items_from_pdf(pdf_path):
     for idx, sku_match in enumerate(sku_iter):
         sku = sku_match.group(1).strip().rstrip(',').strip()
         sku = re.sub(r'\s*(Promotions|promotion|promo|free gift|gift)\s*$', '', sku, flags=re.IGNORECASE).strip()
+        sku = _clean_raw_sku(sku)
         if not sku:
             continue
 
@@ -2035,7 +2048,7 @@ def extract_thirdparty_items(plumb_page):
                 qty = t
             else:
                 sku_parts.append(t)
-        sku = ' '.join(sku_parts).strip()
+        sku = _clean_raw_sku(' '.join(sku_parts).strip())
         if sku:
             items.append((sku, qty or '1'))
     return items
@@ -3278,6 +3291,7 @@ def extract_evri_direct_items(plumb_page):
             # x ≥ 125 is the product name column — we don't need it for SKU
 
         sku = ' '.join(sku_parts).strip()
+        sku = _clean_raw_sku(sku)   # drop any "Item total £…" / price that leaked in
         if qty_str:  # must have a qty to count as a real data row
             items.append((sku, qty_str or '1'))
 
